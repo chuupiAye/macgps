@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.movepin.desktop</string>
+<key>CFBundleName</key><string>Mac位置修改</string>
+<key>CFBundleDisplayName</key><string>Mac位置修改</string>
+<key>CFBundleExecutable</key><string>MacLocation</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.3</string>
+<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSAppleEventsUsageDescription</key><string>用于在你主动点击「重启 Mac」时，向系统发起常规重启请求。</string>
+<key>NSHumanReadableCopyright</key><string>See bundled ORIGINAL-LICENSE.</string>
+</dict></plist>

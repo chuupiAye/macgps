@@ -1,0 +1,8 @@
+.DS_Store
+.build/
+.mac-location.*/
+*.app/
+*.zip
+*-SHA256.txt
+*.swp
+*~
