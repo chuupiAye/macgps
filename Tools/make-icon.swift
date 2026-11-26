@@ -1,0 +1,27 @@
+import AppKit
+let folder=URL(fileURLWithPath:CommandLine.arguments[1]).appendingPathComponent("MacLocation.iconset")
+try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+for(name,size)in[("icon_16x16",16),("icon_16x16@2x",32),("icon_32x32",32),("icon_32x32@2x",64),("icon_128x128",128),("icon_128x128@2x",256),("icon_256x256",256),("icon_256x256@2x",512),("icon_512x512",512),("icon_512x512@2x",1024)]{
+ let rep=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:size,pixelsHigh:size,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+ NSGraphicsContext.saveGraphicsState();NSGraphicsContext.current=NSGraphicsContext(bitmapImageRep:rep)
+ let transform=NSAffineTransform();transform.scale(by:CGFloat(size)/1024);transform.concat()
+ let base=NSBezierPath(roundedRect:NSRect(x:40,y:40,width:944,height:944),xRadius:216,yRadius:216)
+ let shadow=NSShadow();shadow.shadowColor=NSColor.black.withAlphaComponent(0.15);shadow.shadowBlurRadius=20;shadow.shadowOffset=NSSize(width:0,height:-5);shadow.set()
+ NSColor.white.setFill();base.fill()
+ NSShadow().set();base.addClip()
+ NSGradient(starting:NSColor(calibratedRed:0.94,green:0.97,blue:1,alpha:1),ending:NSColor(calibratedRed:0.8,green:0.91,blue:1,alpha:1))!.draw(in:base,angle:90)
+ let park=NSBezierPath();park.move(to:NSPoint(x:20,y:880));park.line(to:NSPoint(x:370,y:1020));park.line(to:NSPoint(x:560,y:380));park.line(to:NSPoint(x:120,y:190));park.close()
+ NSColor(calibratedRed:0.66,green:0.86,blue:0.65,alpha:1).setFill();park.fill()
+ let block=NSBezierPath();block.move(to:NSPoint(x:630,y:20));block.line(to:NSPoint(x:1020,y:190));block.line(to:NSPoint(x:1020,y:600));block.line(to:NSPoint(x:560,y:380));block.close()
+ NSColor(calibratedRed:0.9,green:0.93,blue:0.89,alpha:1).setFill();block.fill()
+ let road=NSBezierPath();road.move(to:NSPoint(x:80,y:300));road.line(to:NSPoint(x:1040,y:750));road.lineWidth=78;NSColor.white.setStroke();road.stroke()
+ let cross=NSBezierPath();cross.move(to:NSPoint(x:270,y:1050));cross.line(to:NSPoint(x:610,y:-30));cross.lineWidth=72;cross.stroke()
+ let route=NSBezierPath();route.move(to:NSPoint(x:160,y:160));route.line(to:NSPoint(x:345,y:235));route.curve(to:NSPoint(x:425,y:360),controlPoint1:NSPoint(x:435,y:272),controlPoint2:NSPoint(x:435,y:300));route.line(to:NSPoint(x:390,y:470));route.curve(to:NSPoint(x:440,y:540),controlPoint1:NSPoint(x:375,y:510),controlPoint2:NSPoint(x:397,y:523));route.line(to:NSPoint(x:650,y:635));route.lineWidth=44;route.lineCapStyle = .round;route.lineJoinStyle = .round;NSColor.white.setStroke();route.stroke();route.lineWidth=28;NSColor(calibratedRed:0.02,green:0.46,blue:0.99,alpha:1).setStroke();route.stroke()
+ let pin=NSBezierPath();pin.move(to:NSPoint(x:655,y:370));pin.curve(to:NSPoint(x:493,y:660),controlPoint1:NSPoint(x:560,y:480),controlPoint2:NSPoint(x:493,y:570));pin.curve(to:NSPoint(x:817,y:660),controlPoint1:NSPoint(x:493,y:875),controlPoint2:NSPoint(x:817,y:875));pin.curve(to:NSPoint(x:655,y:370),controlPoint1:NSPoint(x:817,y:570),controlPoint2:NSPoint(x:750,y:480));pin.close()
+ let pinShadow=NSShadow();pinShadow.shadowColor=NSColor.black.withAlphaComponent(0.18);pinShadow.shadowBlurRadius=18;pinShadow.shadowOffset=NSSize(width:0,height:-12);pinShadow.set();NSColor.white.setFill();pin.fill();NSShadow().set()
+ NSGradient(starting:NSColor(calibratedRed:1,green:0.38,blue:0.32,alpha:1),ending:NSColor(calibratedRed:0.98,green:0.16,blue:0.2,alpha:1))!.draw(in:pin,angle:-90)
+ pin.lineWidth=8;NSColor.white.withAlphaComponent(0.95).setStroke();pin.stroke()
+ NSColor.white.setFill();NSBezierPath(ovalIn:NSRect(x:599,y:607,width:112,height:112)).fill()
+ NSGraphicsContext.restoreGraphicsState()
+ try rep.representation(using:.png,properties:[:])!.write(to:folder.appendingPathComponent(name+".png"))
+}
