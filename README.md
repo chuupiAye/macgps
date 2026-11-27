@@ -1,61 +1,91 @@
-# MacGPS（Mac位置修改）
+<div align="center">
 
-纯原生 macOS 地图选点与模拟定位工具（支持 Apple Silicon 与 Intel 双架构），无需终端、Python 或手动编写 GPX。在地图上点击、拖动红针、搜索地点、输入经纬度，或粘贴高德 / Apple / Google 地图分享链接，即可一键写入这台 Mac 的模拟定位配置并随时还原。
+# MacGPS（Mac 位置修改）
 
-## 核心特性
+**在 Mac 上点一下地图，就能修改这台电脑的定位。**
 
-- **可切换多地图提供商 + 自定义瓦片源**：默认使用 **高德地图（街道）**（中国大陆自动与真实 WGS-84 双向纠偏，落点与切图无偏移）；点击右上角切换胶囊或菜单栏「显示 → 地图提供商」，可一键切换 **Apple 地图（标准 / 卫星混合）**、**高德地图（卫星）**、**OpenStreetMap**、**CARTO 现代地图（浅/深色自适应）**、**Google 地图**、**Esri 卫星影像**，或配置任意 **自定义 XYZ / TMS 瓦片 URL**（支持 `{z}/{x}/{y}`、`{-y}`、子域 `{s}` 与 `WGS-84` / `GCJ-02` 坐标系）。
-- **多源地点搜索 + 分享链接解析**：地点搜索支持在 **Apple 地图** 与 **OpenStreetMap (Nominatim)** 之间自由切换；搜索框支持直接粘贴高德地图（含 `surl.amap.com` 短链接及整段分享文案）、Apple 地图或 Google 地图分享链接，高德中国大陆坐标自动纠偏为 WGS-84。
-- **macOS 原生 Liquid Glass 界面**：在 macOS 26 及以上启用原生 `NSGlassEffectView`、`NSGlassEffectContainerView` 与玻璃胶囊控件；在 macOS 13–15 上自动回退为原生 `NSVisualEffectView` 毛玻璃，同时原生支持 Intel（`x86_64`）与 Apple Silicon（`arm64`）。
-- **常用收藏与地图图钉**：一键收藏常去地点并以快捷胶囊常驻面板顶部；支持重命名、在地图上打上独立图钉标记并点击图钉快速切点。
-- **独立校验提权与事务回滚**：GUI 以普通用户运行；管理员写入由 SHA-256 与代码签名双重校验的独立组件 `MacLocationHelper` 执行，首次操作自动备份原始设置，连续换点始终保留首次原始备份并支持失败回滚。
-- **一键常规重启**：应用或恢复写入成功后，通过 `com.apple.loginwindow` 发起常规系统重启（不强制终止其他应用，提醒先保存工作）。
+无需命令行、无需配置环境，打开即用，用完随时一键还原。  
+支持 Apple Silicon（M 系列）与 Intel 芯片 · 需 macOS 13 及以上
 
-## 安装与使用
+[⬇️ 下载最新版本](https://github.com/chuupiAye/macgps/releases) · [💬 联系作者](#联系作者) · [🛠 从源码构建](#开发者说明)
 
-前往 [Releases](https://github.com/chuupiAye/macgps/releases) 下载 `Mac位置修改-1.3.zip`，解压后将 `Mac位置修改.app` 拖入「应用程序」即可使用（最低要求 **macOS 13.0 Ventura**，原生支持 Intel 与 Apple Silicon）。
+</div>
 
-> 本版使用临时签名，未经 Apple 公证。首次打开若提示无法验证开发者：先尝试打开一次，再到「系统设置 → 隐私与安全性 → 安全性」中找到本应用，点击「仍要打开」并确认。
+> [!IMPORTANT]
+> **首次打开时，需要在「设置 → 隐私与安全性」中，点击「允许」**（部分系统显示为「仍要打开」）。  
+> 本软件免费开源、未使用付费苹果开发者签名，首次打开被系统拦截属于正常现象，放行一次即可正常使用。
 
-1. 在地图上点选、拖动红色标记、搜索地名、输入坐标，或粘贴高德 / Apple / Google 分享链接；右上角可随时切换地图提供商与搜索服务。
-2. 点击「应用位置」，核对确认框中的 WGS-84 坐标并通过管理员授权。看到「配置已写入」后保存工作，点击「立即重启 Mac」或手动重启。
-3. 重启后可在苹果「地图」核对当前位置。卸载前请先点「恢复定位」并重启以还原原始设置。
+---
 
-常用快捷键：`⌘F` 搜索或粘贴链接，`⌘0` 回到选定位置，`⌘+` / `⌘-` 缩放，`⌘Q` 退出。
+## 能做什么？
 
-## 权限、备份与隐私
+- **选点很顺手**：点击地图、拖动红色图钉、搜索地名、输入经纬度，或者直接把高德 / 苹果 / Google 地图的分享链接粘到搜索框里都能直接定位。
+- **地图随时换**：默认高德地图，右上角一键切换苹果地图、卫星图、OpenStreetMap、CARTO、Google 地图，也支持自己填地图源。
+- **常去地点一键切**：点星标就能收藏常用位置，常驻在面板顶部，还能在地图上打图钉标记。
+- **改完随时能恢复**：首次修改前会自动备份原始定位，不想用了点「恢复定位」重启就能还原，卸载软件前记得先点恢复。
+- **原生好看又省心**：贴合 macOS 原生风格（macOS 26 自动启用 Liquid Glass 玻璃质感），不读取你的真实位置，支持一键常规重启。
 
-- 原始备份保存在 `/var/db/mac-location-preferences-probe/`（root 持有 `0700`，文件 `0600`），连续换点始终保留首次原始备份 `original.json`，中断记录保存在 `pending.json`。请勿手动删除或编辑。
-- App 不主动读取你的真实位置（`showsUserLocation = false`）；第三方地图瓦片仅使用无 Cookie 的内存缓存，搜索结果缓存仅存内存；展开「位置记录」可一键清除全部本机记录、收藏、图钉与缓存（不影响系统备份）。
+---
 
-## 从源码构建与测试
+## 怎么用？
 
-在装有 Xcode Command Line Tools 的 Mac 上，从仓库根目录执行：
+1. 前往 [Releases 页面](https://github.com/chuupiAye/macgps/releases) 下载最新压缩包，解压后把 **Mac位置修改.app** 拖进「应用程序」。
+2. 双击打开（如被拦截，前往 **设置 → 隐私与安全性 → 点击「允许」**）。
+3. 在地图上选好想去的地点，点击 **「应用位置」** 并输入开机密码授权。
+4. 保存手头工作后，点击 **「立即重启 Mac」**，重启后打开苹果「地图」就能看到定位已经生效。
 
-```sh
-./build.sh
-```
+> 用完想恢复真实定位？打开软件点 **「恢复定位」** 并重启即可。
 
-构建脚本会自动运行 **33 项测试**（18 项定位事务与回滚测试 + 13 项 UI/地图源/坐标纠偏/链接解析/收藏测试 + 2 项提权组件完整性校验），并生成 `arm64 + x86_64` 通用 `.app`。
-
-打包发布压缩包与 SHA-256 校验文件：
-
-```sh
-./Tools/package.sh ../dist
-```
+---
 
 ## 联系作者
 
-如遇到问题、有功能建议或想交流使用，欢迎微信扫码联系作者，或直接提交 [Issue](https://github.com/chuupiAye/macgps/issues)：
+遇到问题、有想法建议，或想交流使用，欢迎微信扫码联系作者，也可以直接提 [Issue](https://github.com/chuupiAye/macgps/issues)：
 
 <img src="AuthorQR.png" alt="联系作者二维码" width="180" />
 
 ---
 
-## 致谢与开源许可
+## 开发者说明
 
-本项目的底层 macOS 模拟定位配置项及备份格式基于开源项目 [FOJGF/macos-simulated-location](https://github.com/FOJGF/macos-simulated-location)（MIT License），在此向原作者致谢。
+<details>
+<summary>点击展开：常用快捷键、隐私与备份机制、从源码构建</summary>
 
-在此基础上，**MacGPS** 重写为纯原生 macOS 图形化应用，并新增了多地图提供商切换与自定义瓦片源、分享链接解析与 GCJ-02 双向纠偏、常用收藏与地图图钉、双架构通用打包、独立校验提权组件及一键常规重启等功能。
+### 常用快捷键
+- `⌘F`：搜索地点或粘贴分享链接
+- `⌘0`：回到当前选定位置
+- `⌘+` / `⌘-`：放大 / 缩小地图
+- `⌘Q`：退出应用
 
-本项目同样采用 **MIT License** 开源，详见 [LICENSE](LICENSE) 与 [ORIGINAL-LICENSE](ORIGINAL-LICENSE)。
+### 隐私与备份说明
+- 本软件不读取你的真实位置，地图瓦片与搜索结果仅使用无 Cookie 的内存缓存；展开「位置记录」可一键清除全部本机记录、收藏与缓存。
+- 首次修改定位时会自动备份原始系统配置到 `/var/db/mac-location-preferences-probe/`，后续多次换点都会保留这份初始备份，切勿手动删除。
+- 界面以普通权限运行，管理员写入由内置完整性校验后的独立组件 `MacLocationHelper` 执行。
+- 高德中国大陆坐标与自定义 GCJ-02 地图源均会自动与标准 WGS-84 坐标双向纠偏。
+
+### 从源码构建与测试
+需要 macOS 与 Xcode Command Line Tools，在仓库根目录执行：
+
+```sh
+bash build.sh
+```
+
+构建会自动运行 33 项测试（核心备份与回滚事务、UI 与多地图源/纠偏/链接解析逻辑、提权组件校验），并生成 `arm64 + x86_64` 双架构通用应用。
+
+打包分发压缩包与 SHA-256 校验文件：
+
+```sh
+bash Tools/package.sh ../dist
+```
+
+</details>
+
+---
+
+## 致谢与开源协议
+
+本项目的底层 macOS 模拟定位配置与备份格式基于开源项目 [FOJGF/macos-simulated-location](https://github.com/FOJGF/macos-simulated-location)（MIT License），在此向原作者致谢。
+
+在此基础上，**MacGPS** 重写为纯原生 macOS 图形应用，并新增了多地图提供商切换与自定义瓦片源、分享链接解析与自动纠偏、常用收藏与地图图钉、双架构打包及一键重启等功能。
+
+本项目基于 **MIT License** 开源，详见 [LICENSE](LICENSE) 与 [ORIGINAL-LICENSE](ORIGINAL-LICENSE)。
