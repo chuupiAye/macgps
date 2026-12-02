@@ -43,12 +43,23 @@ enum PrivilegedAction {
     end run
     """#
 
-    static func run(_ action: String, lat: Double, lon: Double) throws -> (Int32, String) {
+    static func run(_ action: String, lat: Double, lon: Double, countryCode: String? = nil) throws -> (Int32, String) {
         let args: [String]
-        if action == "restore" { args = ["restore"] }
-        else if action == "apply", lat.isFinite, lon.isFinite, (-90...90).contains(lat), (-180...180).contains(lon) {
-            args = ["apply", String(lat), String(lon)]
-        } else { throw GUIError("操作或坐标无效。") }
+        if action == "restore" {
+            args = ["restore"]
+        } else if action == "apply", lat.isFinite, lon.isFinite, (-90...90).contains(lat), (-180...180).contains(lon) {
+            if let raw = countryCode {
+                let code = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                guard code.count == 2, code.unicodeScalars.allSatisfy({ $0.value >= 65 && $0.value <= 90 }) else {
+                    throw GUIError("目标国家码无效。")
+                }
+                args = ["apply", String(lat), String(lon), "--country", code]
+            } else {
+                args = ["apply", String(lat), String(lon)]
+            }
+        } else {
+            throw GUIError("操作或坐标无效。")
+        }
 
         let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/MacLocationHelper")
         guard let handle = try? FileHandle(forReadingFrom: helper) else { throw GUIError("应用缺少定位组件，请重新获取完整应用。") }

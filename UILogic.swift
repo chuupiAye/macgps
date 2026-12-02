@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct LocationPoint: Equatable {
@@ -1141,5 +1142,252 @@ enum LocationUILogic {
         default:
             return .failure("无法自动发起重启（错误码 \(status)）。请点击屏幕左上角  →「重新启动…」手动重启。")
         }
+    }
+}
+
+// MARK: - v1.4 Beta: Country Code Sync, Helper Response Parsing & Environment Diagnostics
+
+struct CountryCodePreset: Equatable {
+    let code: String // "AUTO" or ISO-3166-1 alpha-2 uppercase
+    let label: String
+    let shortLabel: String
+
+    static let autoCode = "AUTO"
+
+    static let presets: [CountryCodePreset] = [
+        CountryCodePreset(code: "AUTO", label: "自动识别（按所选位置）", shortLabel: "自动"),
+        CountryCodePreset(code: "US", label: "US · 美国", shortLabel: "US"),
+        CountryCodePreset(code: "JP", label: "JP · 日本", shortLabel: "JP"),
+        CountryCodePreset(code: "GB", label: "GB · 英国", shortLabel: "GB"),
+        CountryCodePreset(code: "CA", label: "CA · 加拿大", shortLabel: "CA"),
+        CountryCodePreset(code: "AU", label: "AU · 澳大利亚", shortLabel: "AU"),
+        CountryCodePreset(code: "SG", label: "SG · 新加坡", shortLabel: "SG"),
+        CountryCodePreset(code: "HK", label: "HK · 香港", shortLabel: "HK"),
+        CountryCodePreset(code: "TW", label: "TW · 台湾", shortLabel: "TW"),
+        CountryCodePreset(code: "DE", label: "DE · 德国", shortLabel: "DE"),
+        CountryCodePreset(code: "KR", label: "KR · 韩国", shortLabel: "KR"),
+    ]
+
+    static func normalizedPreference(_ raw: String?) -> String {
+        let trimmed = (raw ?? autoCode).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if trimmed == autoCode { return autoCode }
+        if presets.contains(where: { $0.code == trimmed }) { return trimmed }
+        if trimmed.count == 2 && trimmed.unicodeScalars.allSatisfy({ $0.value >= 65 && $0.value <= 90 }) {
+            return trimmed
+        }
+        return autoCode
+    }
+}
+
+enum CoordinateCountryResolver {
+    /// Offline heuristic fallback for common destinations when CLGeocoder is unavailable or slow.
+    static func fallbackCountryCode(lat: Double, lon: Double) -> String {
+        // Hong Kong & Macau
+        if (22.15...22.56).contains(lat) && (113.82...114.45).contains(lon) { return "HK" }
+        if (22.10...22.22).contains(lat) && (113.52...113.60).contains(lon) { return "MO" }
+        // Taiwan
+        if (21.85...25.35).contains(lat) && (119.30...122.05).contains(lon) { return "TW" }
+        // Singapore
+        if (1.15...1.48).contains(lat) && (103.60...104.10).contains(lon) { return "SG" }
+        // Japan
+        if (24.0...45.6).contains(lat) && (122.9...146.0).contains(lon) { return "JP" }
+        // South Korea
+        if (33.1...38.6).contains(lat) && (124.6...130.9).contains(lon) { return "KR" }
+        // United Kingdom
+        if (49.8...60.9).contains(lat) && (-8.6...1.8).contains(lon) { return "GB" }
+        // Germany
+        if (47.2...55.1).contains(lat) && (5.8...15.1).contains(lon) { return "DE" }
+        // France
+        if (41.3...51.1).contains(lat) && (-5.2...9.6).contains(lon) { return "FR" }
+        // Australia
+        if (-44.0...(-10.0)).contains(lat) && (112.0...154.0).contains(lon) { return "AU" }
+        // United States (contiguous + Alaska + Hawaii)
+        if ((24.4...49.4).contains(lat) && (-125.0...(-66.8)).contains(lon))
+            || ((51.2...71.5).contains(lat) && (-179.2...(-129.9)).contains(lon))
+            || ((18.9...22.3).contains(lat) && (-160.3...(-154.7)).contains(lon)) {
+            return "US"
+        }
+        // Canada
+        if (41.7...83.2).contains(lat) && (-141.0...(-52.5)).contains(lon) { return "CA" }
+        // Mainland China
+        if ChinaCoordinateTransform.isInMainlandChina(lat: lat, lon: lon) { return "CN" }
+        return "US"
+    }
+
+    static func resolve(preference: String, geocodedISO: String?, lat: Double, lon: Double) -> String {
+        let pref = CountryCodePreset.normalizedPreference(preference)
+        if pref != CountryCodePreset.autoCode { return pref }
+        if let iso = geocodedISO?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+           iso.count == 2, iso.unicodeScalars.allSatisfy({ $0.value >= 65 && $0.value <= 90 }) {
+            return iso
+        }
+        return fallbackCountryCode(lat: lat, lon: lon)
+    }
+}
+
+enum CountrySyncOutcome: Equatable {
+    case none
+    case applied(String)
+    case restored
+    case skippedMissing
+    case error(String)
+}
+
+struct ParsedHelperOutcome: Equatable {
+    let baseAction: String // "applied", "restored", "nothing"
+    let country: CountrySyncOutcome
+}
+
+enum HelperResponseParser {
+    static func parse(_ raw: String) -> ParsedHelperOutcome? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        let base = parts[0]
+        guard ["applied", "restored", "nothing"].contains(base) else { return nil }
+        guard parts.count == 2 else {
+            return ParsedHelperOutcome(baseAction: base, country: .none)
+        }
+        let suffix = parts[1]
+        if suffix.hasPrefix("country_applied:") {
+            let code = String(suffix.dropFirst("country_applied:".count))
+            return ParsedHelperOutcome(baseAction: base, country: .applied(code))
+        }
+        if suffix == "country_restored" {
+            return ParsedHelperOutcome(baseAction: base, country: .restored)
+        }
+        if suffix == "country_skipped_missing" {
+            return ParsedHelperOutcome(baseAction: base, country: .skippedMissing)
+        }
+        if suffix.hasPrefix("country_error:") {
+            let err = String(suffix.dropFirst("country_error:".count))
+            return ParsedHelperOutcome(baseAction: base, country: .error(err))
+        }
+        return nil
+    }
+}
+
+struct RegionDiagnosticsSnapshot: Equatable {
+    let localeIdentifier: String
+    let systemRegionCode: String
+    let pepGcc: String?
+    let countrydCombined: [String]
+    let countrydWiFi: [String]
+    let countrydGeoIP: [String]
+    let countrydLocked: Bool
+    let countrydPresent: Bool
+    let geoServicesCountryCode: String?
+}
+
+enum RegionDiagnosticsReader {
+    static let newsSupportedRegions: Set<String> = ["US", "GB", "CA", "AU"]
+
+    static func parseCountrydData(_ data: Data) -> (combined: [String], wifi: [String], geoIP: [String])? {
+        guard let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let root = obj as? [String: Any],
+              let objects = root["$objects"] as? [Any] else { return nil }
+        func extractUID(_ value: Any?) -> Int? {
+            guard let value else { return nil }
+            if let dict = value as? [String: Any], let n = dict["CF$UID"] as? Int { return n }
+            let s = String(describing: value)
+            guard let range = s.range(of: #"value\s*=\s*(\d+)"#, options: .regularExpression) else { return nil }
+            return Int(s[range].filter { $0.isASCII && $0.isNumber })
+        }
+        guard let top = root["$top"] as? [String: Any],
+              let rootIdx = extractUID(top["root"]),
+              rootIdx >= 0, rootIdx < objects.count,
+              let topDict = objects[rootIdx] as? [String: Any] else { return nil }
+        func readList(_ key: String) -> [String] {
+            guard let arrIdx = extractUID(topDict[key]), arrIdx > 0, arrIdx < objects.count,
+                  let arrDict = objects[arrIdx] as? [String: Any],
+                  let nsObjs = arrDict["NS.objects"] as? [Any] else { return [] }
+            return nsObjs.compactMap { elem -> String? in
+                guard let estIdx = extractUID(elem), estIdx > 0, estIdx < objects.count,
+                      let est = objects[estIdx] as? [String: Any],
+                      let ccIdx = extractUID(est["CountryCode"]), ccIdx > 0, ccIdx < objects.count,
+                      let cc = objects[ccIdx] as? String else { return nil }
+                return cc
+            }
+        }
+        return (
+            combined: readList("CombinedEstimate"),
+            wifi: readList("LocalCountryEstimatesWiFiAPs"),
+            geoIP: readList("LocalCountryEstimatesGeoIP")
+        )
+    }
+
+    static func parseGeoServicesDirectStore(_ data: Data) -> String? {
+        guard let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let root = obj as? [String: Any],
+              let sourced = root["DeviceCountryCodeSourced"] as? [String: Any],
+              let cc = sourced["cc"] as? String else { return nil }
+        return cc
+    }
+
+    static func extractRegionCode(from localeIdentifier: String) -> String {
+        let loc = Locale(identifier: localeIdentifier)
+        if #available(macOS 13.0, *) {
+            return loc.region?.identifier.uppercased() ?? ""
+        } else {
+            return (loc.regionCode ?? "").uppercased()
+        }
+    }
+
+    static func adviceText(for snapshot: RegionDiagnosticsSnapshot) -> String {
+        var issues: [String] = []
+        if snapshot.countrydPresent && snapshot.countrydCombined.contains("CN") {
+            let wifiHint = snapshot.countrydWiFi.contains("CN") ? "（周围 Wi-Fi 广播的 CN 信号覆盖了 GeoIP）" : ""
+            issues.append("• countryd 综合国家码仍为 CN\(wifiHint)：请勾选主面板「同步国家码 (Beta)」并重新应用 + 重启 Mac。")
+        }
+        if snapshot.pepGcc == "CN" {
+            issues.append("• Apple 定位域名 gspe1-ssl.ls.apple.com 当前仍走国内出口：请检查代理规则覆盖 *.ls.apple.com 或开启全局 / TUN 模式。")
+        } else if snapshot.pepGcc == nil {
+            issues.append("• 暂未获取到 Apple 出口 IP（pep/gcc）：请确认网络连接正常后点击「刷新」。")
+        }
+        if !newsSupportedRegions.contains(snapshot.systemRegionCode) {
+            issues.append("• 系统「语言与地区」为 \(snapshot.systemRegionCode.isEmpty ? snapshot.localeIdentifier : snapshot.systemRegionCode)：若需打开 Apple News，请将其改为美国 / 英国 / 加拿大 / 澳大利亚。")
+        }
+        if snapshot.geoServicesCountryCode == "CN" {
+            issues.append("• GeoServices 地图缓存记录为 CN：点击下方「清理地图缓存」后重启地图或重启 Mac。")
+        }
+        if issues.isEmpty {
+            return "全部关键地区信号均已就绪。若刚修改完设置，重启 Mac（或退出重开地图 / Apple News）即可生效。"
+        }
+        return issues.joined(separator: "\n")
+    }
+
+    static func readLocalSnapshot(pepGcc: String?) -> RegionDiagnosticsSnapshot {
+        let globalLocale = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleLocale"] as? String
+        let localeID = (globalLocale?.isEmpty == false ? globalLocale! : Locale.current.identifier)
+        let regionCode = extractRegionCode(from: localeID)
+
+        let countrydPath = "/private/var/db/com.apple.countryd/countryCodeCache.plist"
+        var st = stat()
+        let present = lstat(countrydPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+        let locked = present && (st.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE)) != 0
+        var combined: [String] = []
+        var wifi: [String] = []
+        var geoIP: [String] = []
+        if present, let data = try? Data(contentsOf: URL(fileURLWithPath: countrydPath)),
+           let parsed = parseCountrydData(data) {
+            combined = parsed.combined
+            wifi = parsed.wifi
+            geoIP = parsed.geoIP
+        }
+
+        let geoPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/GeoServices/DirectReadConfigStore.plist")
+        let geoCC = (try? Data(contentsOf: URL(fileURLWithPath: geoPath))).flatMap(parseGeoServicesDirectStore)
+
+        return RegionDiagnosticsSnapshot(
+            localeIdentifier: localeID,
+            systemRegionCode: regionCode,
+            pepGcc: pepGcc,
+            countrydCombined: combined,
+            countrydWiFi: wifi,
+            countrydGeoIP: geoIP,
+            countrydLocked: locked,
+            countrydPresent: present,
+            geoServicesCountryCode: geoCC
+        )
     }
 }
