@@ -249,4 +249,66 @@ test("Nominatim parser and provider disclosure text work cleanly") {
     expect(amapText.contains("高德地图") && amapText.contains("已自动纠偏") && amapText.contains("OSM Nominatim"), "default Amap disclosure reflects active map & search")
 }
 
+test("v1.4 Beta country presets, coordinate fallback resolver, and helper response parser work accurately") {
+    expect(CountryCodePreset.normalizedPreference(nil) == "AUTO", "nil defaults to AUTO")
+    expect(CountryCodePreset.normalizedPreference(" jp ") == "JP", "lowercase trimmed")
+    expect(CountryCodePreset.normalizedPreference("bad!") == "AUTO", "invalid falls back to AUTO")
+
+    expect(CoordinateCountryResolver.resolve(preference: "JP", geocodedISO: "US", lat: 37.33, lon: -122.01) == "JP", "explicit preference wins")
+    expect(CoordinateCountryResolver.resolve(preference: "AUTO", geocodedISO: "fr", lat: 37.33, lon: -122.01) == "FR", "geocoded ISO wins in AUTO")
+    expect(CoordinateCountryResolver.resolve(preference: "AUTO", geocodedISO: nil, lat: 37.335556, lon: -122.009167) == "US", "Apple Park fallback -> US")
+    expect(CoordinateCountryResolver.resolve(preference: "AUTO", geocodedISO: nil, lat: 35.6812, lon: 139.7671) == "JP", "Tokyo fallback -> JP")
+    expect(CoordinateCountryResolver.resolve(preference: "AUTO", geocodedISO: nil, lat: 22.3193, lon: 114.1694) == "HK", "Hong Kong fallback -> HK")
+    expect(CoordinateCountryResolver.resolve(preference: "AUTO", geocodedISO: nil, lat: 25.0330, lon: 121.5654) == "TW", "Taipei fallback -> TW")
+    expect(CoordinateCountryResolver.resolve(preference: "AUTO", geocodedISO: nil, lat: 51.5074, lon: -0.1278) == "GB", "London fallback -> GB")
+    expect(CoordinateCountryResolver.resolve(preference: "AUTO", geocodedISO: nil, lat: 39.9087, lon: 116.3975) == "CN", "Beijing fallback -> CN")
+
+    expect(HelperResponseParser.parse("applied") == ParsedHelperOutcome(baseAction: "applied", country: .none), "plain applied")
+    expect(HelperResponseParser.parse("applied|country_applied:US") == ParsedHelperOutcome(baseAction: "applied", country: .applied("US")), "applied with country")
+    expect(HelperResponseParser.parse("applied|country_restored") == ParsedHelperOutcome(baseAction: "applied", country: .restored), "applied with country restored")
+    expect(HelperResponseParser.parse("applied|country_skipped_missing") == ParsedHelperOutcome(baseAction: "applied", country: .skippedMissing), "applied skipped missing")
+    expect(HelperResponseParser.parse("applied|country_error:权限受限") == ParsedHelperOutcome(baseAction: "applied", country: .error("权限受限")), "applied with country error")
+    expect(HelperResponseParser.parse("restored|country_restored") == ParsedHelperOutcome(baseAction: "restored", country: .restored), "restored both")
+    expect(HelperResponseParser.parse("nothing") == ParsedHelperOutcome(baseAction: "nothing", country: .none), "nothing")
+    expect(HelperResponseParser.parse("unexpected") == nil, "invalid response rejected")
+}
+
+test("v1.4 Beta diagnostics parser and advice generator handle locales, GeoServices store, and Wi-Fi CN override") {
+    expect(RegionDiagnosticsReader.extractRegionCode(from: "en_US") == "US", "en_US -> US")
+    expect(RegionDiagnosticsReader.extractRegionCode(from: "zh_CN@rg=uszzzz") == "US", "region override -> US")
+    expect(RegionDiagnosticsReader.extractRegionCode(from: "zh_CN") == "CN", "zh_CN -> CN")
+
+    let geoPlist: [String: Any] = ["DeviceCountryCodeSourced": ["cc": "CN"]]
+    let geoData = try! PropertyListSerialization.data(fromPropertyList: geoPlist, format: .binary, options: 0)
+    expect(RegionDiagnosticsReader.parseGeoServicesDirectStore(geoData) == "CN", "GeoServices store parsed")
+
+    let blockedSnap = RegionDiagnosticsSnapshot(
+        localeIdentifier: "zh_CN",
+        systemRegionCode: "CN",
+        pepGcc: "CN",
+        countrydCombined: ["CN"],
+        countrydWiFi: ["CN"],
+        countrydGeoIP: ["US"],
+        countrydLocked: false,
+        countrydPresent: true,
+        geoServicesCountryCode: "CN"
+    )
+    let blockedAdvice = RegionDiagnosticsReader.adviceText(for: blockedSnap)
+    expect(blockedAdvice.contains("Wi-Fi") && blockedAdvice.contains("gspe1-ssl.ls.apple.com") && blockedAdvice.contains("Apple News") && blockedAdvice.contains("GeoServices"), "all 4 warnings surfaced")
+
+    let readySnap = RegionDiagnosticsSnapshot(
+        localeIdentifier: "en_US",
+        systemRegionCode: "US",
+        pepGcc: "US",
+        countrydCombined: ["US"],
+        countrydWiFi: ["US"],
+        countrydGeoIP: ["US"],
+        countrydLocked: true,
+        countrydPresent: true,
+        geoServicesCountryCode: "US"
+    )
+    let readyAdvice = RegionDiagnosticsReader.adviceText(for: readySnap)
+    expect(readyAdvice.contains("均已就绪"), "clean state reports ready")
+}
+
 print("\(passed) UI logic tests passed.")
