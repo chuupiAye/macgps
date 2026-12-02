@@ -115,4 +115,124 @@ test("Python JSON null backup round-trips; malformed domain rejected") {
     let(_,b,e)=fixtures();b.files["original.json"]=["unexpected":[:]];expectFailure{_=try e.apply(lat:1,lon:2)}
 }
 test("Float formatting differences are accepted during restoration") {var a=simulated(1,2);a[domains[0]]![keys[0]] = .some(Pref(kind:"float",value:"1.000000"));expect(equivalent(a,simulated(1,2)),"float equality")}
+
+final class MockRawBackups: RawBackups {
+    var files: [String: Data] = [:]
+    func loadRaw(_ name: String) throws -> Data? { files[name] }
+    func saveRaw(_ data: Data, as name: String) throws {
+        guard files[name] == nil else { throw AppError("exists") }
+        files[name] = data
+    }
+    func removeRaw(_ name: String) throws { files.removeValue(forKey: name) }
+}
+
+final class MockCountryStore: CountryCacheStore {
+    var present = true
+    var locked = false
+    var bytes: Data
+    var writes = 0
+    init(_ bytes: Data) { self.bytes = bytes }
+    func exists() -> Bool { present }
+    func isLocked() -> Bool { locked }
+    func readBytes() throws -> Data { bytes }
+    func writeBytes(_ data: Data, lock: Bool) throws {
+        writes += 1
+        bytes = data
+        locked = lock
+    }
+}
+
+final class TestEstimate: NSObject, NSCoding {
+    let code: String
+    let priority: Int
+    init(_ code: String, priority: Int) { self.code = code; self.priority = priority }
+    func encode(with coder: NSCoder) {
+        coder.encode(code, forKey: "CountryCode")
+        coder.encode(priority, forKey: "Priority")
+    }
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+final class TestCountryCacheArchive: NSObject, NSCoding {
+    let combined: [TestEstimate]
+    let wifi: [TestEstimate]
+    let geoIP: [TestEstimate]
+    init(combined: [TestEstimate], wifi: [TestEstimate], geoIP: [TestEstimate]) {
+        self.combined = combined; self.wifi = wifi; self.geoIP = geoIP
+    }
+    func encode(with coder: NSCoder) {
+        coder.encode(combined, forKey: "CombinedEstimate")
+        coder.encode(wifi, forKey: "LocalCountryEstimatesWiFiAPs")
+        coder.encode(geoIP, forKey: "LocalCountryEstimatesGeoIP")
+    }
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+func sampleCountryCacheData() -> Data {
+    let archiver = NSKeyedArchiver(requiringSecureCoding: false)
+    let root = TestCountryCacheArchive(
+        combined: [TestEstimate("CN", priority: 1)],
+        wifi: [TestEstimate("CN", priority: 1)],
+        geoIP: [TestEstimate("US", priority: 5)]
+    )
+    archiver.encode(root, forKey: NSKeyedArchiveRootObjectKey)
+    archiver.finishEncoding()
+    return archiver.encodedData
+}
+
+test("CountryCodePatcher inspects and patches real binary NSKeyedArchiver countryd plists") {
+    let original = sampleCountryCacheData()
+    let inspected = CountryCodePatcher.inspect(data: original)
+    expect(inspected != nil, "inspect succeeds")
+    expect(inspected?.combined == ["CN"] && inspected?.wifi == ["CN"] && inspected?.geoIP == ["US"], "original breakdown accurate")
+
+    let (patchedUS, replacedCount) = try CountryCodePatcher.patch(data: original, to: "us")
+    expect(replacedCount >= 2, "replaced both CN and US UIDs")
+    let afterUS = CountryCodePatcher.inspect(data: patchedUS)
+    expect(afterUS?.combined == ["US"] && afterUS?.wifi == ["US"] && afterUS?.geoIP == ["US"], "all estimates patched to US")
+
+    let (patchedJP, _) = try CountryCodePatcher.patch(data: patchedUS, to: "JP")
+    let afterJP = CountryCodePatcher.inspect(data: patchedJP)
+    expect(afterJP?.combined == ["JP"] && afterJP?.wifi == ["JP"] && afterJP?.geoIP == ["JP"], "re-patching works cleanly")
+
+    for bad in ["", "U", "USA", "12", "U1", "cn!"] {
+        expectFailure { _ = try CountryCodePatcher.patch(data: original, to: bad) }
+    }
+}
+
+test("CountryCacheEngine preserves original backup across repeated applies and restores byte-identically") {
+    let original = sampleCountryCacheData()
+    let store = MockCountryStore(original)
+    let backups = MockRawBackups()
+    let engine = CountryCacheEngine(store, backups)
+
+    expect(try engine.apply(countryCode: "US") == "country_applied:US", "first apply US")
+    expect(store.locked && backups.files[CountryCacheEngine.backupName] == original, "locked and original backed up")
+    expect(CountryCodePatcher.inspect(data: store.bytes)?.combined == ["US"], "store updated to US")
+
+    expect(try engine.apply(countryCode: "JP") == "country_applied:JP", "second apply JP")
+    expect(store.locked && backups.files[CountryCacheEngine.backupName] == original, "original backup preserved across repeated moves")
+    expect(CountryCodePatcher.inspect(data: store.bytes)?.combined == ["JP"], "store updated to JP")
+
+    expect(try engine.restore() == "country_restored", "restore succeeds")
+    expect(!store.locked && store.bytes == original && backups.files.isEmpty, "unlocked, byte-identical original restored, backup removed")
+    expect(try engine.restore() == "country_nothing", "second restore is no-op")
+}
+
+test("CountryCacheEngine protects unmanaged locked files and skips cleanly when file is absent") {
+    let original = sampleCountryCacheData()
+    let lockedStore = MockCountryStore(original)
+    lockedStore.locked = true
+    let backups = MockRawBackups()
+    let lockedEngine = CountryCacheEngine(lockedStore, backups)
+    expectFailure { _ = try lockedEngine.apply(countryCode: "US") }
+    expect(lockedStore.writes == 0 && backups.files.isEmpty, "unmanaged locked file untouched")
+
+    let missingStore = MockCountryStore(original)
+    missingStore.present = false
+    let missingEngine = CountryCacheEngine(missingStore, MockRawBackups())
+    expect(try missingEngine.apply(countryCode: "US") == "country_skipped_missing", "missing cache skipped cleanly")
+    expect(missingStore.writes == 0, "no writes when missing")
+}
+
 print(String(passed) + " tests passed. No system preferences were accessed.")
