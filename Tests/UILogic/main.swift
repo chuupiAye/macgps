@@ -294,7 +294,7 @@ test("v1.4 Beta diagnostics parser and advice generator handle locales, GeoServi
         geoServicesCountryCode: "CN"
     )
     let blockedAdvice = RegionDiagnosticsReader.adviceText(for: blockedSnap)
-    expect(blockedAdvice.contains("Wi-Fi") && blockedAdvice.contains("gspe1-ssl.ls.apple.com") && blockedAdvice.contains("Apple News") && blockedAdvice.contains("GeoServices"), "all 4 warnings surfaced")
+    expect(blockedAdvice.contains("Wi-Fi") && blockedAdvice.contains("pep/gcc") && blockedAdvice.contains("Apple News") && blockedAdvice.contains("高德"), "all 4 warnings surfaced")
 
     let readySnap = RegionDiagnosticsSnapshot(
         localeIdentifier: "en_US",
@@ -305,10 +305,81 @@ test("v1.4 Beta diagnostics parser and advice generator handle locales, GeoServi
         countrydGeoIP: ["US"],
         countrydLocked: true,
         countrydPresent: true,
-        geoServicesCountryCode: "US"
+        geoServicesCountryCode: "US",
+        tileGroupStatus: .international,
+        mapsTileReachable: true,
+        siriReachable: true,
+        proxyMode: .tunActive,
+        osVersionString: "Version 26.2"
     )
     let readyAdvice = RegionDiagnosticsReader.adviceText(for: readySnap)
     expect(readyAdvice.contains("均已就绪"), "clean state reports ready")
+}
+
+test("v1.4.0-beta.2 pre-flight guard, proxy mode classifier, locale helper, tile group inspector, and report generator") {
+    // AUTO skips locking CN when mainland China selected
+    expect(CoordinateCountryResolver.effectiveSyncTarget(preference: "AUTO", geocodedISO: nil, lat: 39.9087, lon: 116.3975) == nil, "AUTO skips CN")
+    expect(CoordinateCountryResolver.effectiveSyncTarget(preference: "AUTO", geocodedISO: nil, lat: 37.335556, lon: -122.009167) == "US", "AUTO syncs US")
+    expect(CoordinateCountryResolver.effectiveSyncTarget(preference: "JP", geocodedISO: "CN", lat: 39.9087, lon: 116.3975) == "JP", "explicit override honored")
+
+    // Proxy mode classification
+    expect(ProxyModeClassifier.classify(httpEnabled: true, httpsEnabled: true, socksEnabled: false, pacEnabled: false, activeIPv4UtunCount: 0) == .systemProxyOnly, "HTTP without utun -> systemProxyOnly")
+    expect(ProxyModeClassifier.classify(httpEnabled: true, httpsEnabled: true, socksEnabled: false, pacEnabled: false, activeIPv4UtunCount: 1) == .tunActive, "HTTP + utun -> tunActive")
+    expect(ProxyModeClassifier.classify(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, activeIPv4UtunCount: 0) == .directOrRouter, "neither -> directOrRouter")
+
+    // Locale helper preserves UI language while switching region
+    expect(RegionLocaleHelper.targetLocale(currentLocale: "zh_CN", targetRegion: "US") == "zh-Hans_US", "zh_CN -> zh-Hans_US")
+    expect(RegionLocaleHelper.targetLocale(currentLocale: "zh-Hans_CN", targetRegion: "US") == "zh-Hans_US", "zh-Hans_CN -> zh-Hans_US")
+    expect(RegionLocaleHelper.targetLocale(currentLocale: "zh_TW", targetRegion: "US") == "zh-Hant_US", "zh_TW -> zh-Hant_US")
+    expect(RegionLocaleHelper.targetLocale(currentLocale: "zh_CN@rg=jpzzzz", targetRegion: "US") == "zh-Hans_US", "strips @rg suffix")
+    expect(RegionLocaleHelper.targetLocale(currentLocale: "en_CN", targetRegion: "gb") == "en_GB", "en_CN -> en_GB")
+    expect(RegionLocaleHelper.proxyRulesSnippet.contains("ls.apple.com") && RegionLocaleHelper.proxyRulesSnippet.contains("guzzoni.apple.com"), "proxy rules include maps & Siri")
+
+    // ActiveTileGroup inspection
+    expect(RegionDiagnosticsReader.inspectActiveTileGroup(data: nil) == .missing, "nil -> missing")
+    expect(RegionDiagnosticsReader.inspectActiveTileGroup(data: Data("https://gspe19-cn-ssl.ls.apple.com/tile".utf8)) == .chinaAutoNavi, "CN tile detected")
+    expect(RegionDiagnosticsReader.inspectActiveTileGroup(data: Data("https://gspe19-ssl.ls.apple.com/tile.vf".utf8)) == .international, "International tile detected")
+
+    // Pre-flight guard prevents black-grid maps
+    let safeProbes = NetworkProbeResults(pepGcc: "US", mapsTileReachable: true, siriReachable: true, proxyMode: .tunActive)
+    expect(RegionDiagnosticsReader.assessPreflight(targetCountry: "US", probes: safeProbes) == .safe, "healthy probes pass preflight")
+
+    let httpOnlyProbes = NetworkProbeResults(pepGcc: "US", mapsTileReachable: true, siriReachable: false, proxyMode: .systemProxyOnly)
+    if case .risky(let reasons) = RegionDiagnosticsReader.assessPreflight(targetCountry: "US", probes: httpOnlyProbes) {
+        expect(reasons.contains { $0.contains("TUN") }, "warns about HTTP-only proxy without TUN")
+    } else {
+        expect(false, "HTTP-only proxy should trigger preflight warning")
+    }
+
+    let blockedMapsProbes = NetworkProbeResults(pepGcc: "CN", mapsTileReachable: false, siriReachable: false, proxyMode: .directOrRouter)
+    if case .risky(let reasons) = RegionDiagnosticsReader.assessPreflight(targetCountry: "US", probes: blockedMapsProbes) {
+        expect(reasons.count >= 2 && reasons.contains { $0.contains("黑格") }, "warns about CN exit & unreachable international maps")
+    } else {
+        expect(false, "unreachable maps should trigger preflight warning")
+    }
+
+    // Diagnostic report formatting
+    let report = RegionDiagnosticsReader.diagnosticReportText(
+        for: RegionDiagnosticsSnapshot(
+            localeIdentifier: "zh-Hans_US",
+            systemRegionCode: "US",
+            pepGcc: "US",
+            countrydCombined: ["US"],
+            countrydWiFi: ["US"],
+            countrydGeoIP: ["US"],
+            countrydLocked: true,
+            countrydPresent: true,
+            geoServicesCountryCode: "US",
+            tileGroupStatus: .international,
+            mapsTileReachable: true,
+            siriReachable: true,
+            proxyMode: .directOrRouter,
+            osVersionString: "Version 26.2"
+        ),
+        appVersion: "1.4.0-beta.2",
+        architecture: "Apple Silicon (arm64)"
+    )
+    expect(report.contains("1.4.0-beta.2") && report.contains("International") && report.contains("zh-Hans_US"), "diagnostic report complete")
 }
 
 print("\(passed) UI logic tests passed.")
