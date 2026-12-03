@@ -1223,6 +1223,17 @@ enum CoordinateCountryResolver {
         }
         return fallbackCountryCode(lat: lat, lon: lon)
     }
+
+    /// Returns the country code to lock when overseas sync is enabled, or nil when AUTO resolves to CN
+    /// so mainland China selections stay GPS-only instead of unnecessarily locking countryd to CN.
+    static func effectiveSyncTarget(preference: String, geocodedISO: String?, lat: Double, lon: Double) -> String? {
+        let pref = CountryCodePreset.normalizedPreference(preference)
+        let resolved = resolve(preference: pref, geocodedISO: geocodedISO, lat: lat, lon: lon)
+        if pref == CountryCodePreset.autoCode && resolved == "CN" {
+            return nil
+        }
+        return resolved
+    }
 }
 
 enum CountrySyncOutcome: Equatable {
@@ -1267,6 +1278,94 @@ enum HelperResponseParser {
     }
 }
 
+enum ActiveTileGroupStatus: Equatable {
+    case missing
+    case chinaAutoNavi
+    case international
+    case unknown(sizeBytes: Int)
+}
+
+enum ProxyModeKind: Equatable {
+    case systemProxyOnly
+    case tunActive
+    case directOrRouter
+
+    var label: String {
+        switch self {
+        case .systemProxyOnly: return "仅系统 HTTP/SOCKS 代理（未开 TUN）"
+        case .tunActive: return "已开启 TUN / VPN 虚拟网卡"
+        case .directOrRouter: return "直连或旁路由透明网关"
+        }
+    }
+}
+
+enum ProxyModeClassifier {
+    static func classify(
+        httpEnabled: Bool,
+        httpsEnabled: Bool,
+        socksEnabled: Bool,
+        pacEnabled: Bool,
+        activeIPv4UtunCount: Int
+    ) -> ProxyModeKind {
+        if activeIPv4UtunCount > 0 { return .tunActive }
+        if httpEnabled || httpsEnabled || socksEnabled || pacEnabled { return .systemProxyOnly }
+        return .directOrRouter
+    }
+}
+
+struct NetworkProbeResults: Equatable {
+    let pepGcc: String?
+    let mapsTileReachable: Bool?
+    let siriReachable: Bool?
+    let proxyMode: ProxyModeKind
+}
+
+enum PreflightAssessment: Equatable {
+    case safe
+    case risky(reasons: [String])
+}
+
+enum RegionLocaleHelper {
+    /// Builds a target AppleLocale identifier that switches only the region while keeping the user's UI language.
+    static func targetLocale(currentLocale: String, targetRegion rawRegion: String) -> String {
+        let region = rawRegion.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard region.count == 2, region.unicodeScalars.allSatisfy({ $0.value >= 65 && $0.value <= 90 }) else {
+            return currentLocale
+        }
+        let base = currentLocale.split(separator: "@", maxSplits: 1).first.map(String.init) ?? currentLocale
+        let langPart = base.split(separator: "_", maxSplits: 1).first.map(String.init) ?? "en"
+        let normalizedLang: String
+        if langPart.lowercased() == "zh" {
+            let upper = base.uppercased()
+            if upper.contains("HANT") || upper.contains("_TW") || upper.contains("_HK") || upper.contains("_MO") {
+                normalizedLang = "zh-Hant"
+            } else {
+                normalizedLang = "zh-Hans"
+            }
+        } else {
+            normalizedLang = langPart.isEmpty ? "en" : langPart
+        }
+        return "\(normalizedLang)_\(region)"
+    }
+
+    static let proxyRulesSnippet = """
+    # MacGPS 推荐代理规则（Clash / Mihomo / Surge / Shadowrocket 通用）
+    # 重要：请务必开启代理软件的 TUN / 增强模式，且不要对以下 Apple 域名开启 MITM 解密
+    DOMAIN-SUFFIX,ls.apple.com,PROXY
+    DOMAIN-SUFFIX,gspe1-ssl.ls.apple.com,PROXY
+    DOMAIN-SUFFIX,gspe19-ssl.ls.apple.com,PROXY
+    DOMAIN-SUFFIX,gspe35-ssl.ls.apple.com,PROXY
+    DOMAIN-SUFFIX,gspe79-ssl.ls.apple.com,PROXY
+    DOMAIN-SUFFIX,apple-relay.apple.com,PROXY
+    DOMAIN-SUFFIX,apple-relay.cloudflare.com,PROXY
+    DOMAIN-SUFFIX,apple-relay.fastly-edge.com,PROXY
+    DOMAIN-SUFFIX,guzzoni.apple.com,PROXY
+    DOMAIN-SUFFIX,smoot.apple.com,PROXY
+    DOMAIN-SUFFIX,news-edge.apple.com,PROXY
+    DOMAIN-SUFFIX,news-events.apple.com,PROXY
+    """
+}
+
 struct RegionDiagnosticsSnapshot: Equatable {
     let localeIdentifier: String
     let systemRegionCode: String
@@ -1277,6 +1376,43 @@ struct RegionDiagnosticsSnapshot: Equatable {
     let countrydLocked: Bool
     let countrydPresent: Bool
     let geoServicesCountryCode: String?
+    let tileGroupStatus: ActiveTileGroupStatus
+    let mapsTileReachable: Bool?
+    let siriReachable: Bool?
+    let proxyMode: ProxyModeKind
+    let osVersionString: String
+
+    init(
+        localeIdentifier: String,
+        systemRegionCode: String,
+        pepGcc: String?,
+        countrydCombined: [String],
+        countrydWiFi: [String],
+        countrydGeoIP: [String],
+        countrydLocked: Bool,
+        countrydPresent: Bool,
+        geoServicesCountryCode: String?,
+        tileGroupStatus: ActiveTileGroupStatus = .missing,
+        mapsTileReachable: Bool? = nil,
+        siriReachable: Bool? = nil,
+        proxyMode: ProxyModeKind = .directOrRouter,
+        osVersionString: String = ""
+    ) {
+        self.localeIdentifier = localeIdentifier
+        self.systemRegionCode = systemRegionCode
+        self.pepGcc = pepGcc
+        self.countrydCombined = countrydCombined
+        self.countrydWiFi = countrydWiFi
+        self.countrydGeoIP = countrydGeoIP
+        self.countrydLocked = countrydLocked
+        self.countrydPresent = countrydPresent
+        self.geoServicesCountryCode = geoServicesCountryCode
+        self.tileGroupStatus = tileGroupStatus
+        self.mapsTileReachable = mapsTileReachable
+        self.siriReachable = siriReachable
+        self.proxyMode = proxyMode
+        self.osVersionString = osVersionString
+    }
 }
 
 enum RegionDiagnosticsReader {
@@ -1324,6 +1460,19 @@ enum RegionDiagnosticsReader {
         return cc
     }
 
+    static func inspectActiveTileGroup(data: Data?) -> ActiveTileGroupStatus {
+        guard let data, !data.isEmpty else { return .missing }
+        let hasCN = data.range(of: Data("gspe19-cn-ssl".utf8)) != nil
+            || data.range(of: Data("gspe21-cn-ssl".utf8)) != nil
+            || data.range(of: Data("autonavi".utf8)) != nil
+        if hasCN { return .chinaAutoNavi }
+        let hasIntl = data.range(of: Data("gspe19-ssl.ls.apple.com".utf8)) != nil
+            || data.range(of: Data("gspe35-ssl.ls.apple.com".utf8)) != nil
+            || data.range(of: Data("gspe79-ssl.ls.apple.com".utf8)) != nil
+        if hasIntl { return .international }
+        return .unknown(sizeBytes: data.count)
+    }
+
     static func extractRegionCode(from localeIdentifier: String) -> String {
         let loc = Locale(identifier: localeIdentifier)
         if #available(macOS 13.0, *) {
@@ -1333,30 +1482,100 @@ enum RegionDiagnosticsReader {
         }
     }
 
+    static func assessPreflight(targetCountry: String, probes: NetworkProbeResults) -> PreflightAssessment {
+        let target = targetCountry.uppercased()
+        guard target != "CN" else { return .safe }
+        var reasons: [String] = []
+        if probes.pepGcc == "CN" {
+            reasons.append("Apple 出口 IP（pep/gcc）当前仍为 CN，系统仍会优先走国内线路。")
+        } else if probes.pepGcc == nil {
+            reasons.append("未能连上 Apple 出口检测（gspe1-ssl.ls.apple.com）。")
+        }
+        if probes.mapsTileReachable == false {
+            reasons.append("无法连通国际版苹果地图服务器（gspe19-ssl.ls.apple.com），锁定海外国家码后苹果地图可能出现黑格。")
+        }
+        if probes.proxyMode == .systemProxyOnly {
+            reasons.append("检测到仅开启了系统 HTTP/SOCKS 代理（未开 TUN / 增强模式）；地图后台（geod）和 Siri AI 不会走普通系统代理，容易黑格或无法使用。")
+        }
+        return reasons.isEmpty ? .safe : .risky(reasons: reasons)
+    }
+
+    static func localIssueCount(for snapshot: RegionDiagnosticsSnapshot) -> Int {
+        var count = 0
+        if snapshot.countrydPresent && snapshot.countrydCombined.contains("CN") { count += 1 }
+        if snapshot.proxyMode == .systemProxyOnly { count += 1 }
+        if snapshot.geoServicesCountryCode == "CN" || snapshot.tileGroupStatus == .chinaAutoNavi { count += 1 }
+        if snapshot.countrydLocked && snapshot.tileGroupStatus == .missing { count += 1 }
+        if !newsSupportedRegions.contains(snapshot.systemRegionCode) { count += 1 }
+        return count
+    }
+
     static func adviceText(for snapshot: RegionDiagnosticsSnapshot) -> String {
         var issues: [String] = []
+        if snapshot.proxyMode == .systemProxyOnly {
+            issues.append("• 检测到仅开了系统 HTTP/SOCKS 代理（未开 TUN）：News 能开，但苹果地图后台（geod）和 Siri AI 必须开启代理软件的 TUN / 增强模式，并确保不直连 *.ls.apple.com、不开启 MITM。")
+        }
         if snapshot.countrydPresent && snapshot.countrydCombined.contains("CN") {
             let wifiHint = snapshot.countrydWiFi.contains("CN") ? "（周围 Wi-Fi 广播的 CN 信号覆盖了 GeoIP）" : ""
-            issues.append("• countryd 综合国家码仍为 CN\(wifiHint)：请勾选主面板「同步国家码 (Beta)」并重新应用 + 重启 Mac。")
+            issues.append("• countryd 综合国家码仍为 CN\(wifiHint)：请保持主面板「海外地区同步 (Beta)」开启并应用 + 重启 Mac。")
         }
         if snapshot.pepGcc == "CN" {
-            issues.append("• Apple 定位域名 gspe1-ssl.ls.apple.com 当前仍走国内出口：请检查代理规则覆盖 *.ls.apple.com 或开启全局 / TUN 模式。")
+            issues.append("• Apple 出口 IP（pep/gcc）为 CN：请点击下方「复制代理规则」把 Apple 地图与 AI 域名加入代理。")
         } else if snapshot.pepGcc == nil {
-            issues.append("• 暂未获取到 Apple 出口 IP（pep/gcc）：请确认网络连接正常后点击「刷新」。")
+            issues.append("• 暂未获取到 Apple 出口 IP（pep/gcc）：请确认网络和代理正常后点「刷新检测」。")
+        }
+        if snapshot.mapsTileReachable == false {
+            issues.append("• 国际地图服务器（gspe19-ssl）连接失败：地图可能出现黑格，请检查节点及 TUN 模式。")
+        } else if snapshot.tileGroupStatus == .chinaAutoNavi || snapshot.geoServicesCountryCode == "CN" {
+            issues.append("• 地图仍残留高德国内服缓存：点击下方「重置地图缓存」后重开苹果地图即可刷新。")
+        } else if snapshot.tileGroupStatus == .missing && snapshot.countrydLocked {
+            issues.append("• 国际版瓦片配置（ActiveTileGroup.pbd）尚未下载：若打开地图一片黑格，多半是代理未开 TUN 模式导致 geod 连不上国际服。")
+        }
+        if snapshot.siriReachable == false {
+            issues.append("• Siri / Apple Intelligence 域名（guzzoni.apple.com）不可达：请开启 TUN 模式且不要对该域名做 MITM 解密。")
         }
         if !newsSupportedRegions.contains(snapshot.systemRegionCode) {
-            issues.append("• 系统「语言与地区」为 \(snapshot.systemRegionCode.isEmpty ? snapshot.localeIdentifier : snapshot.systemRegionCode)：若需打开 Apple News，请将其改为美国 / 英国 / 加拿大 / 澳大利亚。")
-        }
-        if snapshot.geoServicesCountryCode == "CN" {
-            issues.append("• GeoServices 地图缓存记录为 CN：点击下方「清理地图缓存」后重启地图或重启 Mac。")
+            issues.append("• 系统地区为 \(snapshot.systemRegionCode.isEmpty ? snapshot.localeIdentifier : snapshot.systemRegionCode)：若需打开 Apple News，可点下方「一键切美区（保中文）」并重启。")
         }
         if issues.isEmpty {
-            return "全部关键地区信号均已就绪。若刚修改完设置，重启 Mac（或退出重开地图 / Apple News）即可生效。"
+            return "全部关键环境信号均已就绪！若刚改完设置，重启 Mac（或重开地图 / Apple News）即可生效。"
         }
         return issues.joined(separator: "\n")
     }
 
-    static func readLocalSnapshot(pepGcc: String?) -> RegionDiagnosticsSnapshot {
+    static func diagnosticReportText(for snapshot: RegionDiagnosticsSnapshot, appVersion: String, architecture: String) -> String {
+        let tileDesc: String
+        switch snapshot.tileGroupStatus {
+        case .missing: tileDesc = "missing"
+        case .chinaAutoNavi: tileDesc = "CN (AutoNavi)"
+        case .international: tileDesc = "International (non-CN)"
+        case .unknown(let sz): tileDesc = "unknown (\(sz) bytes)"
+        }
+        let mapNet = snapshot.mapsTileReachable.map { $0 ? "OK" : "FAIL" } ?? "pending"
+        let siriNet = snapshot.siriReachable.map { $0 ? "OK" : "FAIL" } ?? "pending"
+        let combined = snapshot.countrydCombined.isEmpty ? "none" : snapshot.countrydCombined.joined(separator: ",")
+        let wifi = snapshot.countrydWiFi.isEmpty ? "none" : snapshot.countrydWiFi.joined(separator: ",")
+        let geoIP = snapshot.countrydGeoIP.isEmpty ? "none" : snapshot.countrydGeoIP.joined(separator: ",")
+        return """
+        MacGPS 诊断报告（不含个人坐标与 IP）
+        - App: \(appVersion) (\(architecture))
+        - macOS: \(snapshot.osVersionString)
+        - AppleLocale: \(snapshot.localeIdentifier) (region=\(snapshot.systemRegionCode))
+        - Proxy Mode: \(snapshot.proxyMode.label)
+        - Apple pep/gcc: \(snapshot.pepGcc ?? "unavailable")
+        - Intl Maps (gspe19-ssl): \(mapNet) | ActiveTileGroup: \(tileDesc)
+        - Siri (guzzoni): \(siriNet)
+        - countryd: present=\(snapshot.countrydPresent), locked=\(snapshot.countrydLocked), combined=\(combined), wifi=\(wifi), geoIP=\(geoIP)
+        - GeoServices DirectReadConfigStore: \(snapshot.geoServicesCountryCode ?? "cleared")
+        """
+    }
+
+    static func readLocalSnapshot(
+        pepGcc: String?,
+        mapsTileReachable: Bool? = nil,
+        siriReachable: Bool? = nil,
+        proxyMode: ProxyModeKind = .directOrRouter
+    ) -> RegionDiagnosticsSnapshot {
         let globalLocale = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleLocale"] as? String
         let localeID = (globalLocale?.isEmpty == false ? globalLocale! : Locale.current.identifier)
         let regionCode = extractRegionCode(from: localeID)
@@ -1375,8 +1594,12 @@ enum RegionDiagnosticsReader {
             geoIP = parsed.geoIP
         }
 
-        let geoPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/GeoServices/DirectReadConfigStore.plist")
+        let geoBase = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/GeoServices")
+        let geoPath = (geoBase as NSString).appendingPathComponent("DirectReadConfigStore.plist")
         let geoCC = (try? Data(contentsOf: URL(fileURLWithPath: geoPath))).flatMap(parseGeoServicesDirectStore)
+
+        let tilePath = (geoBase as NSString).appendingPathComponent("ActiveTileGroup.pbd")
+        let tileStatus = inspectActiveTileGroup(data: try? Data(contentsOf: URL(fileURLWithPath: tilePath)))
 
         return RegionDiagnosticsSnapshot(
             localeIdentifier: localeID,
@@ -1387,7 +1610,12 @@ enum RegionDiagnosticsReader {
             countrydGeoIP: geoIP,
             countrydLocked: locked,
             countrydPresent: present,
-            geoServicesCountryCode: geoCC
+            geoServicesCountryCode: geoCC,
+            tileGroupStatus: tileStatus,
+            mapsTileReachable: mapsTileReachable,
+            siriReachable: siriReachable,
+            proxyMode: proxyMode,
+            osVersionString: ProcessInfo.processInfo.operatingSystemVersionString
         )
     }
 }

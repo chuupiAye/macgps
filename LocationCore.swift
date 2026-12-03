@@ -341,6 +341,13 @@ enum CountryCodePatcher {
                 objects[idx] = target
                 replaced += 1
             }
+            // Refresh archived NSDate timestamps so countryd treats the patched estimate as fresh.
+            let nowRef = Date().timeIntervalSinceReferenceDate
+            for i in 0..<objects.count {
+                if let dict = objects[i] as? NSMutableDictionary, dict["NS.time"] != nil {
+                    dict["NS.time"] = nowRef
+                }
+            }
         } else {
             func walk(_ node: Any) {
                 if let dict = node as? NSMutableDictionary {

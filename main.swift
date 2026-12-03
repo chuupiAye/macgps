@@ -4,10 +4,111 @@ import CoreServices
 import Foundation
 import MapKit
 import QuartzCore
+import SystemConfiguration
 
-private let appAgent = "MacGPS/1.4.0-beta.1 (macOS desktop map picker)"
+private let appVersionString = "1.4.0-beta.2"
+private let appAgent = "MacGPS/1.4.0-beta.2 (macOS desktop map picker)"
 private let projectGitHubURL = URL(string: "https://github.com/chuupiAye/macgps")!
 private let defaultSpanMeters: CLLocationDistance = 22_000 // District-level (区级) default view
+
+enum SystemNetworkInspector {
+    static func detectProxyMode() -> ProxyModeKind {
+        var http = false
+        var https = false
+        var socks = false
+        var pac = false
+        if let dict = SCDynamicStoreCopyProxies(nil) as? [String: Any] {
+            http = (dict[kSCPropNetProxiesHTTPEnable as String] as? NSNumber)?.intValue == 1
+            https = (dict[kSCPropNetProxiesHTTPSEnable as String] as? NSNumber)?.intValue == 1
+            socks = (dict[kSCPropNetProxiesSOCKSEnable as String] as? NSNumber)?.intValue == 1
+            pac = (dict[kSCPropNetProxiesProxyAutoConfigEnable as String] as? NSNumber)?.intValue == 1
+        }
+        var utunIPv4Count = 0
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifaddr) == 0, let first = ifaddr {
+            defer { freeifaddrs(first) }
+            var ptr: UnsafeMutablePointer<ifaddrs>? = first
+            while let cur = ptr {
+                let name = String(cString: cur.pointee.ifa_name)
+                let flags = Int32(cur.pointee.ifa_flags)
+                let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
+                if isUp && name.hasPrefix("utun"),
+                   let addr = cur.pointee.ifa_addr,
+                   addr.pointee.sa_family == UInt8(AF_INET) {
+                    utunIPv4Count += 1
+                }
+                ptr = cur.pointee.ifa_next
+            }
+        }
+        return ProxyModeClassifier.classify(
+            httpEnabled: http,
+            httpsEnabled: https,
+            socksEnabled: socks,
+            pacEnabled: pac,
+            activeIPv4UtunCount: utunIPv4Count
+        )
+    }
+}
+
+enum SystemLocaleSwitcher {
+    private static let backupKey = "originalAppleLocaleBackup"
+
+    static func currentAppleLocale() -> String {
+        if let global = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleLocale"] as? String,
+           !global.isEmpty {
+            return global
+        }
+        return Locale.current.identifier
+    }
+
+    static func hasBackup(defaults: UserDefaults) -> Bool {
+        if let saved = defaults.string(forKey: backupKey), !saved.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    static func switchRegion(to regionCode: String, defaults: UserDefaults) -> (previous: String, updated: String) {
+        let current = currentAppleLocale()
+        if !hasBackup(defaults: defaults) {
+            defaults.set(current, forKey: backupKey)
+        }
+        let target = RegionLocaleHelper.targetLocale(currentLocale: current, targetRegion: regionCode)
+        CFPreferencesSetValue(
+            "AppleLocale" as CFString,
+            target as CFString,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+        CFPreferencesSynchronize(
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+        return (current, target)
+    }
+
+    static func restoreIfBackedUp(defaults: UserDefaults) -> String? {
+        guard let original = defaults.string(forKey: backupKey), !original.isEmpty else {
+            return nil
+        }
+        CFPreferencesSetValue(
+            "AppleLocale" as CFString,
+            original as CFString,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+        CFPreferencesSynchronize(
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+        defaults.removeObject(forKey: backupKey)
+        return original
+    }
+}
 
 enum SystemRestart {
     /// Requests a standard graceful macOS restart via loginwindow (apps can prompt to save work).
@@ -78,7 +179,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     var activeLocalSearch: MKLocalSearch?
     var activeSearchTask: URLSessionDataTask?
     var activeLinkTask: URLSessionDataTask?
-    var activePepTask: URLSessionDataTask?
+    var activeDiagTasks: [URLSessionDataTask] = []
+    var lastDiagnosticsSnapshot: RegionDiagnosticsSnapshot?
     var searchID = 0
     var busy = false
     var selected: LocationPoint = .defaultApplePark
@@ -179,11 +281,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     var diagLocaleBadge: NSTextField?
     var diagPepValue: NSTextField?
     var diagPepBadge: NSTextField?
-    var diagCountrydValue: NSTextField?
-    var diagCountrydBadge: NSTextField?
     var diagGeoValue: NSTextField?
     var diagGeoBadge: NSTextField?
+    var diagProxyValue: NSTextField?
+    var diagProxyBadge: NSTextField?
+    var diagCountrydValue: NSTextField?
+    var diagCountrydBadge: NSTextField?
     var diagAdviceLabel: NSTextField?
+    var diagLocaleActionButton: GlassPillButton?
 
     var recentChevron: NSImageView!
     var recentCountLabel: NSTextField!
@@ -239,7 +344,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
            let engine = MapSearchEngine(rawValue: rawSearch) {
             currentSearchEngine = engine
         }
-        syncCountryCodeBeta = defaults.bool(forKey: "syncCountryCodeBeta")
+        if defaults.object(forKey: "syncCountryCodeBetaV2") != nil {
+            syncCountryCodeBeta = defaults.bool(forKey: "syncCountryCodeBetaV2")
+        } else if defaults.object(forKey: "syncCountryCodeBeta") != nil {
+            syncCountryCodeBeta = defaults.bool(forKey: "syncCountryCodeBeta")
+        } else {
+            syncCountryCodeBeta = true
+        }
         countryCodePreference = CountryCodePreset.normalizedPreference(defaults.string(forKey: "countryCodePreference"))
 
         setupMainMenu()
@@ -255,6 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         renderSavedPlacesUI()
         refreshProviderUI()
         refreshCountrySyncUI()
+        refreshDiagnosticsButtonBadge()
         scheduleCountryGeocode(for: selected)
         let initial = LocationUILogic.initialStatus(for: selected, lastOperation: defaults.dictionary(forKey: "lastOperation"))
         setStatus(initial)
@@ -704,7 +816,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         let toggleRow = NSView()
         toggleRow.translatesAutoresizingMaskIntoConstraints = false
-        let syncTitleLabel = makeLabel("同步国家码", size: 12, weight: .medium, color: .labelColor)
+        let syncTitleLabel = makeLabel("海外地区同步", size: 12, weight: .medium, color: .labelColor)
         syncTitleLabel.setContentHuggingPriority(.required, for: .horizontal)
 
         let betaPill = NSView()
@@ -877,13 +989,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         let restartNote = makeLabel("应用或恢复后，需重启 Mac 生效", size: 10.5, weight: .regular, color: .tertiaryLabelColor)
         restartNote.alignment = .center
 
-        diagnosticsButton = NSButton(title: "环境诊断（排查高德标 / Apple News）", target: self, action: #selector(openDiagnosticsClicked))
+        diagnosticsButton = NSButton(title: "环境诊断与修复（高德标 / News / 代理）", target: self, action: #selector(openDiagnosticsClicked))
         diagnosticsButton.translatesAutoresizingMaskIntoConstraints = false
         diagnosticsButton.isBordered = false
         diagnosticsButton.font = .systemFont(ofSize: 11, weight: .medium)
         diagnosticsButton.contentTintColor = .controlAccentColor
         diagnosticsButton.alignment = .center
-        diagnosticsButton.toolTip = "检测系统地区、Apple 出口 IP、countryd 缓存与 GeoServices 地图缓存状态"
+        diagnosticsButton.toolTip = "一键检测系统地区、Apple 出口、国际地图瓦片、代理 TUN 模式与 countryd 缓存"
 
         selectionSection.addArrangedSubview(headerRow)
         selectionSection.addArrangedSubview(coordWell)
@@ -2603,10 +2715,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         ])
 
         let titleLabel = makeLabel("MacGPS", size: 19, weight: .bold, color: .labelColor)
-        let subtitleLabel = makeLabel("Mac位置修改 1.4.0-beta.1（测试版） · macOS 原生模拟定位工具", size: 11.5, weight: .medium, color: .secondaryLabelColor)
+        let subtitleLabel = makeLabel("Mac位置修改 \(appVersionString)（测试版） · macOS 原生模拟定位工具", size: 11.5, weight: .medium, color: .secondaryLabelColor)
 
         let descLabel = makeWrappingLabel(
-            "当前底图：\(currentMapProvider.name) · 搜索：\(currentSearchEngine.shortName)\n测试版新增：countryd 国家码缓存同步与锁定、GeoServices 清理、环境诊断。",
+            "当前底图：\(currentMapProvider.name) · 搜索：\(currentSearchEngine.shortName)\n测试版新增：海外地区同步（智能防黑格预检）、一键系统地区切换、代理 TUN 与地图瓦片诊断。",
             size: 11.5,
             color: .secondaryLabelColor
         )
@@ -2738,10 +2850,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         activeAboutSheet = nil
     }
 
-    // MARK: - v1.4 Beta: Country-Code Sync, GeoServices Cleanup & Environment Diagnostics
+    // MARK: - v1.4 Beta: Overseas Sync, Pre-Flight Guard, GeoServices Cleanup & Environment Diagnostics
 
-    private var effectiveTargetCountryCode: String {
-        CoordinateCountryResolver.resolve(
+    private var effectiveTargetCountryCode: String? {
+        CoordinateCountryResolver.effectiveSyncTarget(
             preference: countryCodePreference,
             geocodedISO: resolvedGeocodedISO,
             lat: selected.lat,
@@ -2762,20 +2874,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             lon: selected.lon
         )
         if let firstItem = countryPopup.item(at: 0) {
-            firstItem.title = "自动 (\(autoISO))"
+            firstItem.title = autoISO == "CN" ? "自动 (中国大陆 · 仅GPS)" : "自动 (\(autoISO))"
         }
         if let idx = CountryCodePreset.presets.firstIndex(where: { $0.code == countryCodePreference }) {
             countryPopup.selectItem(at: idx)
         } else {
             countryPopup.selectItem(at: 0)
         }
-        let target = effectiveTargetCountryCode
-        if target == "CN" {
-            countryRowDetailLabel.stringValue = "当前将写入：CN（如要去除高德标，请选 US 等海外国家）"
-            countryRowDetailLabel.textColor = .systemOrange
-        } else {
-            countryRowDetailLabel.stringValue = "将备份原缓存并锁定为 \(target)，应用后自动清理地图缓存。"
+        if let target = effectiveTargetCountryCode {
+            countryRowDetailLabel.stringValue = "应用前自动预检代理与国际地图；锁定 \(target) 并清理旧缓存。"
             countryRowDetailLabel.textColor = .tertiaryLabelColor
+        } else {
+            countryRowDetailLabel.stringValue = "所选位置为中国大陆，本次仅修改 GPS（不锁定国家码）。"
+            countryRowDetailLabel.textColor = .secondaryLabelColor
+        }
+    }
+
+    private func refreshDiagnosticsButtonBadge() {
+        guard let diagnosticsButton else { return }
+        let proxyMode = SystemNetworkInspector.detectProxyMode()
+        let snap = RegionDiagnosticsReader.readLocalSnapshot(pepGcc: nil, proxyMode: proxyMode)
+        let issues = RegionDiagnosticsReader.localIssueCount(for: snap)
+        let hasAppliedBefore = (defaults.dictionary(forKey: "lastOperation")?["action"] as? String) == "applied"
+        if issues > 0 && (snap.countrydLocked || hasAppliedBefore || proxyMode == .systemProxyOnly) {
+            diagnosticsButton.title = "环境诊断与修复 · 发现 \(issues) 项待优化"
+            diagnosticsButton.contentTintColor = .systemOrange
+        } else {
+            diagnosticsButton.title = "环境诊断与修复（高德标 / News / 代理）"
+            diagnosticsButton.contentTintColor = .controlAccentColor
         }
     }
 
@@ -2806,6 +2932,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     @objc private func syncCountryToggled() {
         guard !busy else { return }
         syncCountryCodeBeta = (syncCountrySwitch.state == .on)
+        defaults.set(syncCountryCodeBeta, forKey: "syncCountryCodeBetaV2")
         defaults.set(syncCountryCodeBeta, forKey: "syncCountryCodeBeta")
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
@@ -2813,7 +2940,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             refreshCountrySyncUI()
             inspectorCard.layoutSubtreeIfNeeded()
         }
-        showToast(syncCountryCodeBeta ? "已开启国家码同步（Beta）· 将写入 \(effectiveTargetCountryCode)" : "已关闭国家码同步（应用时将自动还原）")
+        if syncCountryCodeBeta {
+            if let cc = effectiveTargetCountryCode {
+                showToast("已开启海外地区同步（Beta）· 将同步 \(cc)")
+            } else {
+                showToast("已开启海外地区同步（Beta）· 选海外位置时自动生效")
+            }
+        } else {
+            showToast("已关闭海外地区同步（下次应用时自动还原原缓存）")
+        }
     }
 
     @objc private func countryPresetChanged() {
@@ -2825,12 +2960,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     }
 
     @discardableResult
-    private func clearGeoServicesCache() -> (removed: Int, failed: Int) {
+    private func clearGeoServicesCache(terminateMaps: Bool = false) -> (removed: Int, failed: Int, closedMaps: Bool) {
+        var closedMaps = false
+        if terminateMaps {
+            let mapsApps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Maps")
+            for app in mapsApps {
+                if app.terminate() { closedMaps = true }
+            }
+        }
         let fm = FileManager.default
         let cacheURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
             .appendingPathComponent("Library/Caches/GeoServices", isDirectory: true)
         guard let entries = try? fm.contentsOfDirectory(at: cacheURL, includingPropertiesForKeys: nil) else {
-            return (0, 0)
+            return (0, 0, closedMaps)
         }
         var removed = 0
         var failed = 0
@@ -2842,16 +2984,112 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 failed += 1
             }
         }
-        return (removed, failed)
+        return (removed, failed, closedMaps)
+    }
+
+    /// Runs lightweight parallel HTTPS probes for Apple GeoIP (pep/gcc), international Apple Maps tiles, and Siri AI.
+    private func runNetworkProbes(
+        timeout: TimeInterval,
+        trackForDiagnostics: Bool = false,
+        completion: @escaping (NetworkProbeResults, String?) -> Void
+    ) {
+        let proxyMode = SystemNetworkInspector.detectProxyMode()
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var pepCode: String?
+        var pepErr: String?
+        var mapsOK = false
+        var siriOK = false
+        var finished = false
+        var createdTasks: [URLSessionDataTask] = []
+
+        func makeReq(_ urlString: String, method: String) -> URLRequest {
+            var req = URLRequest(url: URL(string: urlString)!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+            req.httpMethod = method
+            req.setValue(appAgent, forHTTPHeaderField: "User-Agent")
+            return req
+        }
+
+        // 1. pep/gcc
+        group.enter()
+        let pepTask = searchSession.dataTask(with: makeReq("https://gspe1-ssl.ls.apple.com/pep/gcc", method: "GET")) { data, response, error in
+            lock.lock()
+            if let error {
+                pepErr = error.localizedDescription
+            } else if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                pepErr = "HTTP \(http.statusCode)"
+            } else if let data {
+                let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if raw.count == 2 && raw.unicodeScalars.allSatisfy({ $0.value >= 65 && $0.value <= 90 }) {
+                    pepCode = raw
+                } else {
+                    pepErr = "返回异常：\(raw.prefix(24))"
+                }
+            }
+            lock.unlock()
+            group.leave()
+        }
+        createdTasks.append(pepTask)
+
+        // 2. International Apple Maps edge reachability (any HTTP response proves TLS + routing work)
+        group.enter()
+        let mapsTask = searchSession.dataTask(with: makeReq("https://gspe19-ssl.ls.apple.com/", method: "HEAD")) { _, response, error in
+            lock.lock()
+            mapsOK = (error == nil && response is HTTPURLResponse)
+            lock.unlock()
+            group.leave()
+        }
+        createdTasks.append(mapsTask)
+
+        // 3. Siri / Apple Intelligence endpoint reachability
+        group.enter()
+        let siriTask = searchSession.dataTask(with: makeReq("https://guzzoni.apple.com/", method: "HEAD")) { _, response, error in
+            lock.lock()
+            siriOK = (error == nil && response is HTTPURLResponse)
+            lock.unlock()
+            group.leave()
+        }
+        createdTasks.append(siriTask)
+
+        if trackForDiagnostics {
+            activeDiagTasks.forEach { $0.cancel() }
+            activeDiagTasks = createdTasks
+        }
+        createdTasks.forEach { $0.resume() }
+
+        let finishOnce: () -> Void = {
+            lock.lock()
+            if finished { lock.unlock(); return }
+            finished = true
+            let result = NetworkProbeResults(
+                pepGcc: pepCode,
+                mapsTileReachable: mapsOK,
+                siriReachable: siriOK,
+                proxyMode: proxyMode
+            )
+            let errCopy = pepErr
+            lock.unlock()
+            DispatchQueue.main.async {
+                completion(result, errCopy)
+            }
+        }
+
+        group.notify(queue: .global(qos: .userInitiated)) {
+            finishOnce()
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout + 0.4) {
+            createdTasks.forEach { $0.cancel() }
+            finishOnce()
+        }
     }
 
     @objc func openDiagnosticsClicked() {
         guard !busy else { return }
         if activeDiagnosticsSheet != nil { return }
 
-        let sheetWidth: CGFloat = 436
+        let sheetWidth: CGFloat = 478
         let sheet = ClosableSheetWindow(
-            contentRect: NSRect(x: 0, y: 0, width: sheetWidth, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: sheetWidth, height: 520),
             styleMask: [.titled],
             backing: .buffered,
             defer: false
@@ -2871,20 +3109,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 12
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 22, bottom: 18, right: 22)
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top: 18, left: 22, bottom: 18, right: 22)
 
         let titleRow = NSStackView()
         titleRow.orientation = .horizontal
         titleRow.alignment = .centerY
         titleRow.spacing = 8
         let titleIcon = makeSymbolView("checkmark.shield.fill", size: 17, weight: .semibold, tint: .controlAccentColor)
-        let titleLabel = makeLabel("环境诊断（Beta）", size: 16, weight: .bold, color: .labelColor)
+        let titleLabel = makeLabel("环境诊断与修复（Beta）", size: 16, weight: .bold, color: .labelColor)
         titleRow.addArrangedSubview(titleIcon)
         titleRow.addArrangedSubview(titleLabel)
 
         let subtitleLabel = makeWrappingLabel(
-            "排查苹果地图高德标与 Apple News 地区限制的 4 项本机信号，全部在本地检查（仅向 Apple 官方 pep/gcc 检测出口国家码）。",
+            "一站式排查苹果地图高德标 / 黑格、Apple News 地区限制与 Siri AI 网络问题（全部本地检测，不上传个人位置）。",
             size: 11,
             color: .secondaryLabelColor
         )
@@ -2904,15 +3142,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             row.addSubview(valLbl)
             NSLayoutConstraint.activate([
                 nameLbl.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-                nameLbl.topAnchor.constraint(equalTo: row.topAnchor, constant: 9),
+                nameLbl.topAnchor.constraint(equalTo: row.topAnchor, constant: 8),
                 badgeLbl.trailingAnchor.constraint(equalTo: row.trailingAnchor),
                 badgeLbl.centerYAnchor.constraint(equalTo: nameLbl.centerYAnchor),
                 badgeLbl.leadingAnchor.constraint(greaterThanOrEqualTo: nameLbl.trailingAnchor, constant: 8),
 
                 valLbl.leadingAnchor.constraint(equalTo: row.leadingAnchor),
                 valLbl.trailingAnchor.constraint(equalTo: row.trailingAnchor),
-                valLbl.topAnchor.constraint(equalTo: nameLbl.bottomAnchor, constant: 3),
-                valLbl.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -9),
+                valLbl.topAnchor.constraint(equalTo: nameLbl.bottomAnchor, constant: 2.5),
+                valLbl.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -8),
             ])
             return (row, valLbl, badgeLbl)
         }
@@ -2926,22 +3164,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         let (localeRow, localeVal, localeBadge) = makeDiagRow(title: "1. 系统语言与地区（AppleLocale）")
         let (pepRow, pepVal, pepBadge) = makeDiagRow(title: "2. Apple 出口 IP（pep/gcc）")
-        let (countrydRow, countrydVal, countrydBadge) = makeDiagRow(title: "3. 底层国家码缓存（countryd）")
-        let (geoRow, geoVal, geoBadge) = makeDiagRow(title: "4. 地图配置缓存（GeoServices）")
+        let (geoRow, geoVal, geoBadge) = makeDiagRow(title: "3. 国际地图与瓦片缓存（GeoServices）")
+        let (proxyRow, proxyVal, proxyBadge) = makeDiagRow(title: "4. 代理模式与 Siri AI（TUN / guzzoni）")
+        let (countrydRow, countrydVal, countrydBadge) = makeDiagRow(title: "5. 底层国家码缓存（countryd）")
 
         diagLocaleValue = localeVal
         diagLocaleBadge = localeBadge
         diagPepValue = pepVal
         diagPepBadge = pepBadge
-        diagCountrydValue = countrydVal
-        diagCountrydBadge = countrydBadge
         diagGeoValue = geoVal
         diagGeoBadge = geoBadge
+        diagProxyValue = proxyVal
+        diagProxyBadge = proxyBadge
+        diagCountrydValue = countrydVal
+        diagCountrydBadge = countrydBadge
 
         let d1 = HairlineView()
         let d2 = HairlineView()
         let d3 = HairlineView()
-        for v in [localeRow, d1, pepRow, d2, countrydRow, d3, geoRow] {
+        let d4 = HairlineView()
+        for v in [localeRow, d1, pepRow, d2, geoRow, d3, proxyRow, d4, countrydRow] {
             cardStack.addArrangedSubview(v)
             v.widthAnchor.constraint(equalTo: cardStack.widthAnchor).isActive = true
         }
@@ -2961,9 +3203,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         NSLayoutConstraint.activate([
             adviceLabel.leadingAnchor.constraint(equalTo: adviceWell.leadingAnchor, constant: 12),
             adviceLabel.trailingAnchor.constraint(equalTo: adviceWell.trailingAnchor, constant: -12),
-            adviceLabel.topAnchor.constraint(equalTo: adviceWell.topAnchor, constant: 9),
-            adviceLabel.bottomAnchor.constraint(equalTo: adviceWell.bottomAnchor, constant: -9),
+            adviceLabel.topAnchor.constraint(equalTo: adviceWell.topAnchor, constant: 8),
+            adviceLabel.bottomAnchor.constraint(equalTo: adviceWell.bottomAnchor, constant: -8),
         ])
+
+        let findMyTip = makeWrappingLabel(
+            "💡 验证定位请看本机「地图」蓝点；iPhone「查找 (Find My)」显示「在你身边 (With You)」是蓝牙近场感应，不代表定位失效。",
+            size: 10.5,
+            color: .tertiaryLabelColor
+        )
 
         let quickRow = NSStackView()
         quickRow.orientation = .horizontal
@@ -2972,25 +3220,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         quickRow.spacing = 8
 
         let localeBtn = GlassPillButton(
-            title: "打开语言与地区",
+            title: "一键切美区",
             symbol: "globe",
             style: .secondary,
             height: 32,
-            fontSize: 12,
+            fontSize: 11.5,
             target: self,
-            action: #selector(openLocalizationSettingsClicked)
+            action: #selector(quickLocaleActionClicked)
         )
+        diagLocaleActionButton = localeBtn
         let clearGeoBtn = GlassPillButton(
-            title: "清理地图缓存",
-            symbol: "trash",
+            title: "重置地图缓存",
+            symbol: "arrow.triangle.2.circlepath",
             style: .secondary,
             height: 32,
-            fontSize: 12,
+            fontSize: 11.5,
             target: self,
             action: #selector(clearGeoCacheClicked)
         )
+        let copyRulesBtn = GlassPillButton(
+            title: "复制代理规则",
+            symbol: "doc.on.doc",
+            style: .secondary,
+            height: 32,
+            fontSize: 11.5,
+            target: self,
+            action: #selector(copyProxyRulesClicked)
+        )
         quickRow.addArrangedSubview(localeBtn)
         quickRow.addArrangedSubview(clearGeoBtn)
+        quickRow.addArrangedSubview(copyRulesBtn)
 
         let footerRow = NSStackView()
         footerRow.orientation = .horizontal
@@ -3002,9 +3261,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             symbol: "arrow.clockwise",
             style: .secondary,
             height: 32,
-            fontSize: 12,
+            fontSize: 11.5,
             target: self,
             action: #selector(refreshDiagnosticsClicked)
+        )
+        let copyReportBtn = GlassPillButton(
+            title: "复制诊断报告",
+            symbol: "square.and.arrow.up",
+            style: .secondary,
+            height: 32,
+            fontSize: 11.5,
+            target: self,
+            action: #selector(copyDiagnosticsReportClicked)
         )
         let closeBtn = GlassPillButton(
             title: "完成",
@@ -3018,21 +3286,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         spacer.translatesAutoresizingMaskIntoConstraints = false
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         footerRow.addArrangedSubview(refreshBtn)
+        footerRow.addArrangedSubview(copyReportBtn)
         footerRow.addArrangedSubview(spacer)
         footerRow.addArrangedSubview(closeBtn)
         NSLayoutConstraint.activate([
-            refreshBtn.widthAnchor.constraint(equalToConstant: 112),
-            closeBtn.widthAnchor.constraint(equalToConstant: 96),
+            refreshBtn.widthAnchor.constraint(equalToConstant: 96),
+            copyReportBtn.widthAnchor.constraint(equalToConstant: 122),
+            closeBtn.widthAnchor.constraint(equalToConstant: 86),
         ])
 
         stack.addArrangedSubview(titleRow)
         stack.addArrangedSubview(subtitleLabel)
         stack.addArrangedSubview(card)
         stack.addArrangedSubview(adviceWell)
+        stack.addArrangedSubview(findMyTip)
         stack.addArrangedSubview(quickRow)
         stack.addArrangedSubview(footerRow)
         stack.setCustomSpacing(4, after: titleRow)
-        stack.setCustomSpacing(10, after: quickRow)
+        stack.setCustomSpacing(8, after: findMyTip)
+        stack.setCustomSpacing(8, after: quickRow)
 
         root.addSubview(stack)
         sheet.contentView = root
@@ -3046,6 +3318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             subtitleLabel.widthAnchor.constraint(equalToConstant: contentWidth),
             card.widthAnchor.constraint(equalToConstant: contentWidth),
             adviceWell.widthAnchor.constraint(equalToConstant: contentWidth),
+            findMyTip.widthAnchor.constraint(equalToConstant: contentWidth),
             quickRow.widthAnchor.constraint(equalToConstant: contentWidth),
             footerRow.widthAnchor.constraint(equalToConstant: contentWidth),
         ])
@@ -3055,20 +3328,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         root.layoutSubtreeIfNeeded()
         let fitted = root.fittingSize
-        sheet.setContentSize(NSSize(width: sheetWidth, height: max(410, ceil(fitted.height))))
+        sheet.setContentSize(NSSize(width: sheetWidth, height: max(500, ceil(fitted.height))))
         window.beginSheet(sheet) { [weak self] _ in
-            self?.activePepTask?.cancel()
-            self?.activePepTask = nil
+            self?.activeDiagTasks.forEach { $0.cancel() }
+            self?.activeDiagTasks.removeAll()
             self?.activeDiagnosticsSheet = nil
             self?.diagLocaleValue = nil
             self?.diagLocaleBadge = nil
             self?.diagPepValue = nil
             self?.diagPepBadge = nil
-            self?.diagCountrydValue = nil
-            self?.diagCountrydBadge = nil
             self?.diagGeoValue = nil
             self?.diagGeoBadge = nil
+            self?.diagProxyValue = nil
+            self?.diagProxyBadge = nil
+            self?.diagCountrydValue = nil
+            self?.diagCountrydBadge = nil
             self?.diagAdviceLabel = nil
+            self?.diagLocaleActionButton = nil
+            self?.refreshDiagnosticsButtonBadge()
         }
     }
 
@@ -3079,58 +3356,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     private func refreshDiagnostics() {
         diagRefreshToken += 1
         let token = diagRefreshToken
-        activePepTask?.cancel()
-        activePepTask = nil
+        let proxyMode = SystemNetworkInspector.detectProxyMode()
+        let initialSnap = RegionDiagnosticsReader.readLocalSnapshot(
+            pepGcc: nil,
+            mapsTileReachable: nil,
+            siriReachable: nil,
+            proxyMode: proxyMode
+        )
+        lastDiagnosticsSnapshot = initialSnap
+        renderDiagnostics(initialSnap, probesLoading: true, pepError: nil)
 
-        let initialSnap = RegionDiagnosticsReader.readLocalSnapshot(pepGcc: nil)
-        renderDiagnostics(initialSnap, pepLoading: true, pepError: nil)
-
-        guard let url = URL(string: "https://gspe1-ssl.ls.apple.com/pep/gcc") else { return }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
-        req.setValue(appAgent, forHTTPHeaderField: "User-Agent")
-        let task = searchSession.dataTask(with: req) { [weak self] data, response, error in
-            DispatchQueue.main.async {
-                guard let self, token == self.diagRefreshToken, self.activeDiagnosticsSheet != nil else { return }
-                self.activePepTask = nil
-                var pepCode: String?
-                var pepErr: String?
-                if let error {
-                    pepErr = error.localizedDescription
-                } else if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    pepErr = "HTTP \(http.statusCode)"
-                } else if let data {
-                    let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                    if raw.count == 2 && raw.unicodeScalars.allSatisfy({ $0.value >= 65 && $0.value <= 90 }) {
-                        pepCode = raw
-                    } else {
-                        pepErr = "返回异常：\(raw.prefix(24))"
-                    }
-                }
-                let updated = RegionDiagnosticsReader.readLocalSnapshot(pepGcc: pepCode)
-                self.renderDiagnostics(updated, pepLoading: false, pepError: pepErr)
-            }
+        runNetworkProbes(timeout: 7.0, trackForDiagnostics: true) { [weak self] probes, pepErr in
+            guard let self, token == self.diagRefreshToken, self.activeDiagnosticsSheet != nil else { return }
+            self.activeDiagTasks.removeAll()
+            let updated = RegionDiagnosticsReader.readLocalSnapshot(
+                pepGcc: probes.pepGcc,
+                mapsTileReachable: probes.mapsTileReachable,
+                siriReachable: probes.siriReachable,
+                proxyMode: probes.proxyMode
+            )
+            self.lastDiagnosticsSnapshot = updated
+            self.renderDiagnostics(updated, probesLoading: false, pepError: pepErr)
         }
-        activePepTask = task
-        task.resume()
     }
 
-    private func renderDiagnostics(_ snap: RegionDiagnosticsSnapshot, pepLoading: Bool, pepError: String?) {
+    private func renderDiagnostics(_ snap: RegionDiagnosticsSnapshot, probesLoading: Bool, pepError: String?) {
         // 1. System locale
         let regionDisplay = snap.systemRegionCode.isEmpty ? "未知" : snap.systemRegionCode
-        diagLocaleValue?.stringValue = "当前：\(snap.localeIdentifier)（地区：\(regionDisplay)）"
+        let hasLocaleBackup = SystemLocaleSwitcher.hasBackup(defaults: defaults)
+        diagLocaleValue?.stringValue = "当前：\(snap.localeIdentifier)（地区：\(regionDisplay)）" + (hasLocaleBackup ? " · 可一键还原" : "")
         if RegionDiagnosticsReader.newsSupportedRegions.contains(snap.systemRegionCode) {
             diagLocaleBadge?.stringValue = "✓ 支持 News"
             diagLocaleBadge?.textColor = .systemGreen
+            diagLocaleActionButton?.title = hasLocaleBackup ? "还原原地区" : "系统地区设置"
         } else if snap.systemRegionCode == "CN" {
             diagLocaleBadge?.stringValue = "⚠ 中国大陆"
             diagLocaleBadge?.textColor = .systemOrange
+            diagLocaleActionButton?.title = "一键切美区(保中文)"
         } else {
             diagLocaleBadge?.stringValue = "• \(regionDisplay)"
             diagLocaleBadge?.textColor = .secondaryLabelColor
+            diagLocaleActionButton?.title = hasLocaleBackup ? "还原原地区" : "一键切美区(保中文)"
         }
 
         // 2. Apple pep/gcc
-        if pepLoading {
+        if probesLoading {
             diagPepValue?.stringValue = "正在请求 https://gspe1-ssl.ls.apple.com/pep/gcc …"
             diagPepBadge?.stringValue = "检测中…"
             diagPepBadge?.textColor = .secondaryLabelColor
@@ -3149,9 +3419,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             diagPepBadge?.textColor = .systemRed
         }
 
-        // 3. countryd
+        // 3. International Maps & GeoServices cache
+        let tileDesc: String
+        switch snap.tileGroupStatus {
+        case .international: tileDesc = "国际服瓦片已加载"
+        case .chinaAutoNavi: tileDesc = "仍为高德国内服"
+        case .missing: tileDesc = "瓦片配置未生成"
+        case .unknown: tileDesc = "瓦片配置已生成"
+        }
+        let storeDesc = snap.geoServicesCountryCode.map { "缓存=\($0)" } ?? "缓存已清空"
+        let mapsNetDesc: String
+        if probesLoading {
+            mapsNetDesc = "正在测速国际服…"
+        } else if snap.mapsTileReachable == true {
+            mapsNetDesc = "gspe19-ssl 连通"
+        } else {
+            mapsNetDesc = "gspe19-ssl 不可达"
+        }
+        diagGeoValue?.stringValue = "\(mapsNetDesc) · \(tileDesc) · \(storeDesc)"
+        if snap.mapsTileReachable == false {
+            diagGeoBadge?.stringValue = "✕ 国际服不通"
+            diagGeoBadge?.textColor = .systemRed
+        } else if snap.tileGroupStatus == .chinaAutoNavi || snap.geoServicesCountryCode == "CN" {
+            diagGeoBadge?.stringValue = "⚠ 含 CN / 高德"
+            diagGeoBadge?.textColor = .systemOrange
+        } else if snap.tileGroupStatus == .international {
+            diagGeoBadge?.stringValue = "✓ 国际服正常"
+            diagGeoBadge?.textColor = .systemGreen
+        } else if snap.tileGroupStatus == .missing && snap.countrydLocked {
+            diagGeoBadge?.stringValue = "⚠ 未拉到瓦片"
+            diagGeoBadge?.textColor = .systemOrange
+        } else {
+            diagGeoBadge?.stringValue = probesLoading ? "检测中…" : "待地图重建"
+            diagGeoBadge?.textColor = .secondaryLabelColor
+        }
+
+        // 4. Proxy mode & Siri AI
+        let siriDesc: String
+        if probesLoading {
+            siriDesc = "正在测 Siri 连通性…"
+        } else if snap.siriReachable == true {
+            siriDesc = "Siri (guzzoni) 连通"
+        } else {
+            siriDesc = "Siri (guzzoni) 不可达"
+        }
+        diagProxyValue?.stringValue = "\(snap.proxyMode.label) · \(siriDesc)"
+        if snap.proxyMode == .systemProxyOnly {
+            diagProxyBadge?.stringValue = "⚠ 未开 TUN"
+            diagProxyBadge?.textColor = .systemOrange
+        } else if snap.siriReachable == false {
+            diagProxyBadge?.stringValue = "⚠ Siri 不通"
+            diagProxyBadge?.textColor = .systemOrange
+        } else if probesLoading {
+            diagProxyBadge?.stringValue = "检测中…"
+            diagProxyBadge?.textColor = .secondaryLabelColor
+        } else {
+            diagProxyBadge?.stringValue = snap.proxyMode == .tunActive ? "✓ TUN 正常" : "✓ 连通正常"
+            diagProxyBadge?.textColor = .systemGreen
+        }
+
+        // 5. countryd
         if !snap.countrydPresent {
-            diagCountrydValue?.stringValue = "本机暂未找到 /private/var/db/com.apple.countryd/countryCodeCache.plist"
+            diagCountrydValue?.stringValue = "本机暂未找到 countryCodeCache.plist · macOS \(snap.osVersionString)"
             diagCountrydBadge?.stringValue = "未生成"
             diagCountrydBadge?.textColor = .secondaryLabelColor
         } else {
@@ -3172,54 +3501,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             }
         }
 
-        // 4. GeoServices
-        if let geoCC = snap.geoServicesCountryCode {
-            diagGeoValue?.stringValue = "DirectReadConfigStore.plist 记录国家码：\(geoCC)"
-            if geoCC == "CN" {
-                diagGeoBadge?.stringValue = "⚠ CN 缓存"
-                diagGeoBadge?.textColor = .systemOrange
-            } else {
-                diagGeoBadge?.stringValue = "✓ \(geoCC)"
-                diagGeoBadge?.textColor = .systemGreen
-            }
-        } else {
-            diagGeoValue?.stringValue = "暂无 GeoServices 地区缓存（重启地图后会按最新状态重建）"
-            diagGeoBadge?.stringValue = "已清空"
-            diagGeoBadge?.textColor = .secondaryLabelColor
-        }
-
         diagAdviceLabel?.stringValue = RegionDiagnosticsReader.adviceText(for: snap)
 
         if let sheet = activeDiagnosticsSheet, let root = sheet.contentView {
             root.layoutSubtreeIfNeeded()
             let fitted = root.fittingSize
-            let targetHeight = max(410, ceil(fitted.height))
+            let targetHeight = max(500, ceil(fitted.height))
             if abs(sheet.frame.height - targetHeight) > 8 {
                 sheet.setContentSize(NSSize(width: sheet.frame.width, height: targetHeight))
             }
         }
     }
 
-    @objc private func openLocalizationSettingsClicked() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension") {
-            NSWorkspace.shared.open(url)
+    @objc private func quickLocaleActionClicked() {
+        let current = SystemLocaleSwitcher.currentAppleLocale()
+        let region = RegionDiagnosticsReader.extractRegionCode(from: current)
+        if RegionDiagnosticsReader.newsSupportedRegions.contains(region) {
+            if let restored = SystemLocaleSwitcher.restoreIfBackedUp(defaults: defaults) {
+                refreshDiagnostics()
+                showToast("已还原系统地区为 \(restored)（重启后完全生效）")
+            } else if let url = URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension") {
+                NSWorkspace.shared.open(url)
+            }
+            return
         }
+        let targetRegion = (effectiveTargetCountryCode.flatMap { RegionDiagnosticsReader.newsSupportedRegions.contains($0) ? $0 : nil }) ?? "US"
+        let res = SystemLocaleSwitcher.switchRegion(to: targetRegion, defaults: defaults)
+        refreshDiagnostics()
+        setRestartRecommended(true)
+        showToast("已将系统地区切换为 \(res.updated)（保留中文界面，重启生效）")
     }
 
     @objc private func clearGeoCacheClicked() {
-        let result = clearGeoServicesCache()
+        let result = clearGeoServicesCache(terminateMaps: true)
         refreshDiagnostics()
+        let closedNote = result.closedMaps ? "并已关闭苹果地图，" : ""
         if result.removed > 0 {
-            showToast("已清理 \(result.removed) 项地图缓存（重启地图或 Mac 后生效）")
+            showToast("已清理 \(result.removed) 项地图缓存，\(closedNote)重开地图即可刷新")
         } else {
-            showToast("地图缓存目录已清空")
+            showToast("地图缓存已清空，\(closedNote)重开地图即可刷新")
         }
+    }
+
+    @objc private func copyProxyRulesClicked() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(RegionLocaleHelper.proxyRulesSnippet, forType: .string)
+        showToast("已复制 Apple 地图/AI 代理规则（请记得同时开启 TUN 模式）")
+    }
+
+    @objc private func copyDiagnosticsReportClicked() {
+        let snap = lastDiagnosticsSnapshot ?? RegionDiagnosticsReader.readLocalSnapshot(
+            pepGcc: nil,
+            proxyMode: SystemNetworkInspector.detectProxyMode()
+        )
+        #if arch(arm64)
+        let arch = "Apple Silicon (arm64)"
+        #else
+        let arch = "Intel (x86_64)"
+        #endif
+        let report = RegionDiagnosticsReader.diagnosticReportText(
+            for: snap,
+            appVersion: appVersionString,
+            architecture: arch
+        )
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(report, forType: .string)
+        showToast("已复制诊断报告（不含个人坐标与 IP）")
     }
 
     @objc private func closeDiagnosticsSheet() {
         guard let sheet = activeDiagnosticsSheet else { return }
-        activePepTask?.cancel()
-        activePepTask = nil
+        activeDiagTasks.forEach { $0.cancel() }
+        activeDiagTasks.removeAll()
         window.endSheet(sheet)
         activeDiagnosticsSheet = nil
     }
@@ -3456,24 +3809,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     }
 
     private func authorize(_ action: String, point: LocationPoint) {
-        let targetCountry: String? = (action == "apply" && syncCountryCodeBeta) ? effectiveTargetCountryCode : nil
+        if action == "apply", syncCountryCodeBeta, let targetCC = effectiveTargetCountryCode {
+            setBusy(true)
+            setStatus(StatusMessage(title: "正在预检网络与代理环境…", detail: "核对 Apple 出口、国际地图连通性与代理模式，防止地图变黑格。", tone: .busy))
+            runNetworkProbes(timeout: 3.0) { [weak self] probes, _ in
+                guard let self else { return }
+                self.setBusy(false)
+                switch RegionDiagnosticsReader.assessPreflight(targetCountry: targetCC, probes: probes) {
+                case .safe:
+                    self.presentActionConfirmation(action: "apply", point: point, targetCountry: targetCC, probes: probes)
+                case .risky(let reasons):
+                    self.presentPreflightWarning(point: point, targetCountry: targetCC, reasons: reasons, probes: probes)
+                }
+            }
+            return
+        }
+        presentActionConfirmation(action: action, point: point, targetCountry: nil, probes: nil)
+    }
+
+    private func presentPreflightWarning(
+        point: LocationPoint,
+        targetCountry: String,
+        reasons: [String],
+        probes: NetworkProbeResults
+    ) {
         let alert = NSAlert()
-        alert.messageText = action == "apply" ? "应用这个位置？" : "恢复原来的定位设置？"
+        alert.alertStyle = .warning
+        alert.messageText = "当前网络环境可能导致苹果地图黑格或 Siri 不可用"
+        let bulletText = reasons.map { "• \($0)" }.joined(separator: "\n")
+        alert.informativeText = """
+        \(bulletText)
+
+        建议先在代理软件开启 TUN / 增强模式并接管 *.ls.apple.com。为避免地图加载不出，你可以先仅修改 GPS 定位，或先打开环境诊断复制代理规则。
+        """
+        alert.addButton(withTitle: "仅修改 GPS 定位（安全）")
+        alert.addButton(withTitle: "打开环境诊断与规则")
+        alert.addButton(withTitle: "仍要同步国家码（\(targetCountry)）")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            switch response {
+            case .alertFirstButtonReturn:
+                self.presentActionConfirmation(action: "apply", point: point, targetCountry: nil, probes: probes)
+            case .alertSecondButtonReturn:
+                self.setStatus(StatusMessage(title: "已暂停应用", detail: "请先在「环境诊断与修复」中核对代理规则与 TUN 模式。", tone: .neutral))
+                self.openDiagnosticsClicked()
+            default:
+                self.presentActionConfirmation(action: "apply", point: point, targetCountry: targetCountry, probes: probes)
+            }
+        }
+    }
+
+    private func presentActionConfirmation(
+        action: String,
+        point: LocationPoint,
+        targetCountry: String?,
+        probes: NetworkProbeResults?
+    ) {
+        let alert = NSAlert()
+        alert.messageText = action == "apply" ? "应用这个位置？" : "恢复原来的定位与地区设置？"
+        var localeCheckbox: NSButton?
+
         if action == "apply" {
             if let cc = targetCountry {
+                let probeLine: String
+                if let pep = probes?.pepGcc, probes?.mapsTileReachable == true {
+                    probeLine = "✓ 网络预检通过（Apple 出口：\(pep) · 国际地图连通）\n"
+                } else {
+                    probeLine = ""
+                }
                 alert.informativeText = String(
-                    format: "%@\n纬度 %.6f · 经度 %.6f\n同步国家码（Beta）：%@（将备份原 countryd 缓存并锁定，同时清理地图缓存）\n\n确认后由 macOS 请求管理员授权。完成后请保存工作并重启 Mac。",
-                    point.name, point.lat, point.lon, cc
+                    format: "%@\n纬度 %.6f · 经度 %.6f\n海外地区同步（Beta）：%@（备份并锁定 countryd 缓存 + 清理地图缓存）\n%@\n确认后由 macOS 请求管理员授权。完成后请保存工作并重启 Mac。",
+                    point.name, point.lat, point.lon, cc, probeLine
                 )
+                let currentLocale = SystemLocaleSwitcher.currentAppleLocale()
+                let currentRegion = RegionDiagnosticsReader.extractRegionCode(from: currentLocale)
+                if RegionDiagnosticsReader.newsSupportedRegions.contains(cc),
+                   !RegionDiagnosticsReader.newsSupportedRegions.contains(currentRegion) {
+                    let cb = NSButton(
+                        checkboxWithTitle: "同时将系统地区改为 \(cc)（保留中文界面，解锁 Apple News；恢复时自动还原）",
+                        target: nil,
+                        action: nil
+                    )
+                    cb.state = .on
+                    cb.font = .systemFont(ofSize: 11.5)
+                    cb.sizeToFit()
+                    alert.accessoryView = cb
+                    localeCheckbox = cb
+                }
             } else {
                 alert.informativeText = String(
-                    format: "%@\n纬度 %.6f · 经度 %.6f\n\n确认后由 macOS 请求管理员授权。完成后请保存工作并重启 Mac。",
+                    format: "%@\n纬度 %.6f · 经度 %.6f\n（仅修改系统 GPS 定位，不锁定国家码）\n\n确认后由 macOS 请求管理员授权。完成后请保存工作并重启 Mac。",
                     point.name, point.lat, point.lon
                 )
             }
         } else {
-            alert.informativeText = "将还原首次应用前备份的系统定位配置与国家码缓存（如有），解除锁定并清理地图缓存。完成后请重启 Mac。"
+            let localeNote = SystemLocaleSwitcher.hasBackup(defaults: defaults) ? "与系统地区（AppleLocale）" : ""
+            alert.informativeText = "将还原首次应用前备份的系统定位配置、国家码缓存\(localeNote)，解除锁定并清理地图缓存。完成后请重启 Mac。"
         }
+
         alert.addButton(withTitle: action == "apply" ? "应用位置" : "恢复设置")
         alert.addButton(withTitle: "取消")
         alert.beginSheetModal(for: window) { [weak self] response in
@@ -3482,9 +3915,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 self.setStatus(StatusMessage(title: "已取消", detail: "此次没有更改系统定位设置。", tone: .neutral))
                 return
             }
+            let shouldSwitchLocale = (action == "apply") && (localeCheckbox?.state == .on) && (targetCountry != nil)
             self.setBusy(true)
             self.setStatus(StatusMessage(
-                title: targetCountry != nil ? "正在更改定位与国家码…" : "正在更改定位…",
+                title: targetCountry != nil ? "正在更改定位与海外地区…" : "正在更改定位…",
                 detail: "请完成系统授权。",
                 tone: .busy
             ))
@@ -3523,24 +3957,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                             self.persistSavedPlaces()
                             self.renderSavedPlacesUI()
                         }
+
+                        var restoredLocaleText: String?
+                        if action == "restore" {
+                            restoredLocaleText = SystemLocaleSwitcher.restoreIfBackedUp(defaults: self.defaults)
+                        }
+
                         if outcome.baseAction == "nothing" {
                             self.defaults.removeObject(forKey: "lastOperation")
-                            self.setRestartRecommended(false)
-                            self.setStatus(StatusMessage(
-                                title: "没有可恢复的备份",
-                                detail: "未发现本工具的原始备份，此次未修改定位。",
-                                tone: .neutral
-                            ))
+                            if let restoredLocaleText {
+                                self.setRestartRecommended(true)
+                                self.setStatus(StatusMessage(
+                                    title: "系统地区已还原 · 请重启",
+                                    detail: "未发现定位备份，但已将系统地区还原为 \(restoredLocaleText)。请重启 Mac 生效。",
+                                    tone: .success
+                                ))
+                            } else {
+                                self.setRestartRecommended(false)
+                                self.setStatus(StatusMessage(
+                                    title: "没有可恢复的备份",
+                                    detail: "未发现本工具的原始备份，此次未修改定位。",
+                                    tone: .neutral
+                                ))
+                            }
+                            self.refreshDiagnosticsButtonBadge()
                             return
+                        }
+
+                        var switchedLocaleNote = ""
+                        if shouldSwitchLocale, let cc = targetCountry {
+                            let switched = SystemLocaleSwitcher.switchRegion(to: cc, defaults: self.defaults)
+                            switchedLocaleNote = "，并已将系统地区设为 \(switched.updated)（保留中文）"
                         }
 
                         var cacheNote = ""
                         let shouldClearGeoCache = (outcome.baseAction == "restored")
                             || (outcome.country != .none)
                         if shouldClearGeoCache {
-                            let cleared = self.clearGeoServicesCache()
+                            let cleared = self.clearGeoServicesCache(terminateMaps: true)
                             if cleared.removed > 0 {
-                                cacheNote = "，并已清理 \(cleared.removed) 项地图缓存"
+                                cacheNote = "，已清理 \(cleared.removed) 项地图缓存"
                             }
                         }
 
@@ -3549,24 +4005,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                         last["date"] = ISO8601DateFormatter().string(from: Date())
                         self.defaults.set(last, forKey: "lastOperation")
                         self.setRestartRecommended(true)
+                        self.refreshDiagnosticsButtonBadge()
+
+                        let restoredLocaleNote = restoredLocaleText.map { "，系统地区已还原为 \($0)" } ?? ""
 
                         switch (outcome.baseAction, outcome.country) {
                         case ("applied", .applied(let cc)):
                             self.setStatus(StatusMessage(
-                                title: "定位与国家码（\(cc)）已写入 · 请重启",
-                                detail: "已备份并锁定 countryd 缓存为 \(cc)\(cacheNote)。请点击下方「立即重启 Mac」，重启后可用「环境诊断」或苹果地图验证。",
+                                title: "定位与海外地区（\(cc)）已写入 · 请重启",
+                                detail: "已备份并锁定 countryd 为 \(cc)\(switchedLocaleNote)\(cacheNote)。请点击下方「立即重启 Mac」，重启后打开本机地图验证（勿以 iPhone 查找 With You 为准）。",
                                 tone: .success
                             ))
                         case ("applied", .restored):
                             self.setStatus(StatusMessage(
                                 title: "定位已写入 · 国家码已还原 · 请重启",
-                                detail: "已按当前关闭状态还原原 countryd 缓存并解锁\(cacheNote)。请重启 Mac 生效。",
+                                detail: "已还原原 countryd 国家码缓存并解锁\(cacheNote)。请重启 Mac 生效。",
                                 tone: .success
                             ))
                         case ("applied", .skippedMissing):
                             self.setStatus(StatusMessage(
                                 title: "定位已写入 · 跳过国家码 · 请重启",
-                                detail: "系统定位已写入；本机暂未生成 countryCodeCache.plist，已跳过国家码步骤\(cacheNote)。请重启 Mac 生效。",
+                                detail: "系统定位已写入\(switchedLocaleNote)；本机暂未生成 countryCodeCache.plist，已跳过国家码步骤\(cacheNote)。请重启 Mac 生效。",
                                 tone: .success
                             ))
                         case ("applied", .error(let msg)):
@@ -3577,14 +4036,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                             ))
                         case ("restored", .restored):
                             self.setStatus(StatusMessage(
-                                title: "定位与国家码已恢复 · 请重启",
-                                detail: "已还原系统定位与原 countryd 缓存并解除锁定\(cacheNote)。请点击下方「立即重启 Mac」生效。",
+                                title: "定位与地区均已恢复 · 请重启",
+                                detail: "已还原系统定位、原 countryd 缓存（已解锁）\(restoredLocaleNote)\(cacheNote)。请点击下方「立即重启 Mac」生效。",
                                 tone: .success
                             ))
                         default:
                             self.setStatus(StatusMessage(
                                 title: outcome.baseAction == "applied" ? "配置已写入 · 请重启" : "原设置已恢复 · 请重启",
-                                detail: "保存工作后，可点击下方「立即重启 Mac」，或在重启后用苹果地图验证。",
+                                detail: "保存工作后，可点击下方「立即重启 Mac」\(restoredLocaleNote)，重启后在本机苹果地图验证。",
                                 tone: .success
                             ))
                         }

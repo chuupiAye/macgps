@@ -34,7 +34,7 @@ printf 'let expectedHelperSHA256 = "%s"\nlet expectedHelperSize = %s\n' "$HASH" 
 xcrun swiftc -O -swift-version 5 "$ROOT/PrivilegedAction.swift" "$WORK/PinnedHelper.swift" "$ROOT/Tests/HelperIntegrity/main.swift" -o "$WORK/test-helper"
 "$WORK/test-helper" "$HELPER"
 for ARCH in arm64 x86_64; do
-  xcrun swiftc -O -swift-version 5 -sdk "$SDK" -target "$ARCH-apple-macos13.0" -framework AppKit -framework CoreLocation -framework CoreServices -framework MapKit -framework QuartzCore "$ROOT/PrivilegedAction.swift" "$WORK/PinnedHelper.swift" "$ROOT/UILogic.swift" "$ROOT/GlassComponents.swift" "$ROOT/main.swift" -o "$WORK/gui-$ARCH"
+  xcrun swiftc -O -swift-version 5 -sdk "$SDK" -target "$ARCH-apple-macos13.0" -framework AppKit -framework CoreLocation -framework CoreServices -framework MapKit -framework QuartzCore -framework SystemConfiguration "$ROOT/PrivilegedAction.swift" "$WORK/PinnedHelper.swift" "$ROOT/UILogic.swift" "$ROOT/GlassComponents.swift" "$ROOT/main.swift" -o "$WORK/gui-$ARCH"
 done
 lipo -create "$WORK/gui-arm64" "$WORK/gui-x86_64" -output "$APP/Contents/MacOS/MacLocation"
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
