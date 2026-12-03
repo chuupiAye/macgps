@@ -145,10 +145,14 @@ final class MockCountryStore: CountryCacheStore {
 final class TestEstimate: NSObject, NSCoding {
     let code: String
     let priority: Int
-    init(_ code: String, priority: Int) { self.code = code; self.priority = priority }
+    let date: Date
+    init(_ code: String, priority: Int, date: Date = Date(timeIntervalSinceReferenceDate: 1000)) {
+        self.code = code; self.priority = priority; self.date = date
+    }
     func encode(with coder: NSCoder) {
         coder.encode(code, forKey: "CountryCode")
         coder.encode(priority, forKey: "Priority")
+        coder.encode(date, forKey: "Timestamp")
     }
     required init?(coder: NSCoder) { fatalError() }
 }
@@ -190,6 +194,14 @@ test("CountryCodePatcher inspects and patches real binary NSKeyedArchiver countr
     expect(replacedCount >= 2, "replaced both CN and US UIDs")
     let afterUS = CountryCodePatcher.inspect(data: patchedUS)
     expect(afterUS?.combined == ["US"] && afterUS?.wifi == ["US"] && afterUS?.geoIP == ["US"], "all estimates patched to US")
+    // Verify NSDate timestamps were refreshed to current time
+    if let plist = try PropertyListSerialization.propertyList(from: patchedUS, options: [], format: nil) as? [String: Any],
+       let objs = plist["$objects"] as? [Any] {
+        let times = objs.compactMap { ($0 as? [String: Any])?["NS.time"] as? Double }
+        expect(!times.isEmpty && times.allSatisfy { $0 > 500_000_000 }, "NSDate timestamps refreshed")
+    } else {
+        expect(false, "patched plist should decode")
+    }
 
     let (patchedJP, _) = try CountryCodePatcher.patch(data: patchedUS, to: "JP")
     let afterJP = CountryCodePatcher.inspect(data: patchedJP)
