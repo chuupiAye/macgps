@@ -1311,13 +1311,41 @@ enum ProxyModeClassifier {
         if httpEnabled || httpsEnabled || socksEnabled || pacEnabled { return .systemProxyOnly }
         return .directOrRouter
     }
+
+    /// Detects Clash / Mihomo / Surge Fake-IP pool (198.18.0.0/15).
+    static func isFakeIPv4(_ address: String) -> Bool {
+        let parts = address.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".")
+        guard parts.count == 4,
+              let a = Int(parts[0]), let b = Int(parts[1]),
+              let c = Int(parts[2]), let d = Int(parts[3]),
+              (0...255).contains(c), (0...255).contains(d) else { return false }
+        return a == 198 && (b == 18 || b == 19)
+    }
 }
 
 struct NetworkProbeResults: Equatable {
     let pepGcc: String?
     let mapsTileReachable: Bool?
     let siriReachable: Bool?
+    let pccRelayReachable: Bool?
+    let fakeIPDetected: Bool
     let proxyMode: ProxyModeKind
+
+    init(
+        pepGcc: String?,
+        mapsTileReachable: Bool?,
+        siriReachable: Bool?,
+        pccRelayReachable: Bool? = nil,
+        fakeIPDetected: Bool = false,
+        proxyMode: ProxyModeKind
+    ) {
+        self.pepGcc = pepGcc
+        self.mapsTileReachable = mapsTileReachable
+        self.siriReachable = siriReachable
+        self.pccRelayReachable = pccRelayReachable
+        self.fakeIPDetected = fakeIPDetected
+        self.proxyMode = proxyMode
+    }
 }
 
 enum PreflightAssessment: Equatable {
@@ -1350,19 +1378,52 @@ enum RegionLocaleHelper {
 
     static let proxyRulesSnippet = """
     # MacGPS 推荐代理规则（Clash / Mihomo / Surge / Shadowrocket 通用）
-    # 重要：请务必开启代理软件的 TUN / 增强模式，且不要对以下 Apple 域名开启 MITM 解密
+    # 重要：
+    # 1. 请放到所有 DIRECT / Apple-CN / GEOIP,CN 规则之前，把 PROXY 改为你的美区/海外节点组名
+    # 2. 请务必开启 TUN / 增强模式，并确认所选节点已开启 UDP 转发（Siri 与照片 AI 扩图依赖 UDP/QUIC）
+    # 3. 请勿对以下 Apple 域名开启 MITM 解密
+
+    # --- Apple 地图与定位（去除高德标 / 防止黑格）---
     DOMAIN-SUFFIX,ls.apple.com,PROXY
     DOMAIN-SUFFIX,gspe1-ssl.ls.apple.com,PROXY
     DOMAIN-SUFFIX,gspe19-ssl.ls.apple.com,PROXY
     DOMAIN-SUFFIX,gspe35-ssl.ls.apple.com,PROXY
     DOMAIN-SUFFIX,gspe79-ssl.ls.apple.com,PROXY
+
+    # --- Apple News ---
+    DOMAIN-SUFFIX,news-edge.apple.com,PROXY
+    DOMAIN-SUFFIX,news-events.apple.com,PROXY
+
+    # --- Siri 与 Apple Intelligence 私有云计算 (PCC / OHTTP 中继) ---
+    DOMAIN,guzzoni.apple.com,PROXY
+    DOMAIN-SUFFIX,smoot.apple.com,PROXY
+    DOMAIN-KEYWORD,siri,PROXY
+    DOMAIN-SUFFIX,cp4.cloudflare.com,PROXY
     DOMAIN-SUFFIX,apple-relay.apple.com,PROXY
     DOMAIN-SUFFIX,apple-relay.cloudflare.com,PROXY
     DOMAIN-SUFFIX,apple-relay.fastly-edge.com,PROXY
-    DOMAIN-SUFFIX,guzzoni.apple.com,PROXY
-    DOMAIN-SUFFIX,smoot.apple.com,PROXY
-    DOMAIN-SUFFIX,news-edge.apple.com,PROXY
-    DOMAIN-SUFFIX,news-events.apple.com,PROXY
+    DOMAIN-SUFFIX,apple-relay.mask.apple-dns.net,PROXY
+    DOMAIN-SUFFIX,mask.icloud.com,PROXY
+    DOMAIN-SUFFIX,mask-h2.icloud.com,PROXY
+    DOMAIN-SUFFIX,mask-api.icloud.com,PROXY
+    DOMAIN-SUFFIX,mask-api.fe.apple-dns.net,PROXY
+    DOMAIN-SUFFIX,mask.apple-dns.net,PROXY
+    DOMAIN-SUFFIX,mask-t.apple-dns.net,PROXY
+    DOMAIN-SUFFIX,gateway.icloud.com,PROXY
+    DOMAIN-SUFFIX,apple-cloudkit.com,PROXY
+
+    # --- Clash Verge / Mihomo 建议追加以下系统进程规则（防止进程直连 17.0.0.0/8）---
+    # PROCESS-NAME,assistantd,PROXY
+    # PROCESS-NAME,BlackPowderInferenceExtension,PROXY
+    # PROCESS-NAME,generativeexperiencesd,PROXY
+    # PROCESS-NAME,modelmanagerd,PROXY
+
+    # --- 如开启 Clash fake-ip 且 Siri/照片 AI 超时，建议加入 fake-ip-filter ---
+    # - '*.apple-relay.*'
+    # - 'cp4.cloudflare.com'
+    # - '*.icloud.com'
+    # - 'guzzoni.apple.com'
+    # - 'smoot.apple.com'
     """
 }
 
@@ -1379,6 +1440,8 @@ struct RegionDiagnosticsSnapshot: Equatable {
     let tileGroupStatus: ActiveTileGroupStatus
     let mapsTileReachable: Bool?
     let siriReachable: Bool?
+    let pccRelayReachable: Bool?
+    let fakeIPDetected: Bool
     let proxyMode: ProxyModeKind
     let osVersionString: String
 
@@ -1395,6 +1458,8 @@ struct RegionDiagnosticsSnapshot: Equatable {
         tileGroupStatus: ActiveTileGroupStatus = .missing,
         mapsTileReachable: Bool? = nil,
         siriReachable: Bool? = nil,
+        pccRelayReachable: Bool? = nil,
+        fakeIPDetected: Bool = false,
         proxyMode: ProxyModeKind = .directOrRouter,
         osVersionString: String = ""
     ) {
@@ -1410,6 +1475,8 @@ struct RegionDiagnosticsSnapshot: Equatable {
         self.tileGroupStatus = tileGroupStatus
         self.mapsTileReachable = mapsTileReachable
         self.siriReachable = siriReachable
+        self.pccRelayReachable = pccRelayReachable
+        self.fakeIPDetected = fakeIPDetected
         self.proxyMode = proxyMode
         self.osVersionString = osVersionString
     }
@@ -1532,7 +1599,13 @@ enum RegionDiagnosticsReader {
             issues.append("• 国际版瓦片配置（ActiveTileGroup.pbd）尚未下载：若打开地图一片黑格，多半是代理未开 TUN 模式导致 geod 连不上国际服。")
         }
         if snapshot.siriReachable == false {
-            issues.append("• Siri / Apple Intelligence 域名（guzzoni.apple.com）不可达：请开启 TUN 模式且不要对该域名做 MITM 解密。")
+            issues.append("• Siri 后端（guzzoni.apple.com）不可达：请开启 TUN 模式、启用节点 UDP 转发，且不要对 Apple 域名做 MITM 解密。")
+        }
+        if snapshot.pccRelayReachable == false {
+            issues.append("• Apple Intelligence 私有云中继（apple-relay）不可达：照片 AI 扩图与云端 Siri 依赖 PCC/OHTTP 中继，请点下方「复制代理规则」补全中继域名与进程规则。")
+        }
+        if snapshot.fakeIPDetected {
+            issues.append("• 检测到代理 Fake-IP（198.18.x.x）：若地图/News 正常但 Siri 或照片 AI 扩图超时，请确认节点已开 UDP 转发，并按「复制代理规则」里的进程规则与 fake-ip-filter 配置。")
         }
         if !newsSupportedRegions.contains(snapshot.systemRegionCode) {
             issues.append("• 系统地区为 \(snapshot.systemRegionCode.isEmpty ? snapshot.localeIdentifier : snapshot.systemRegionCode)：若需打开 Apple News，可点下方「一键切美区（保中文）」并重启。")
@@ -1553,6 +1626,7 @@ enum RegionDiagnosticsReader {
         }
         let mapNet = snapshot.mapsTileReachable.map { $0 ? "OK" : "FAIL" } ?? "pending"
         let siriNet = snapshot.siriReachable.map { $0 ? "OK" : "FAIL" } ?? "pending"
+        let pccNet = snapshot.pccRelayReachable.map { $0 ? "OK" : "FAIL" } ?? "pending"
         let combined = snapshot.countrydCombined.isEmpty ? "none" : snapshot.countrydCombined.joined(separator: ",")
         let wifi = snapshot.countrydWiFi.isEmpty ? "none" : snapshot.countrydWiFi.joined(separator: ",")
         let geoIP = snapshot.countrydGeoIP.isEmpty ? "none" : snapshot.countrydGeoIP.joined(separator: ",")
@@ -1561,10 +1635,10 @@ enum RegionDiagnosticsReader {
         - App: \(appVersion) (\(architecture))
         - macOS: \(snapshot.osVersionString)
         - AppleLocale: \(snapshot.localeIdentifier) (region=\(snapshot.systemRegionCode))
-        - Proxy Mode: \(snapshot.proxyMode.label)
+        - Proxy Mode: \(snapshot.proxyMode.label) | Fake-IP: \(snapshot.fakeIPDetected ? "detected (198.18.x.x)" : "no")
         - Apple pep/gcc: \(snapshot.pepGcc ?? "unavailable")
         - Intl Maps (gspe19-ssl): \(mapNet) | ActiveTileGroup: \(tileDesc)
-        - Siri (guzzoni): \(siriNet)
+        - Siri (guzzoni): \(siriNet) | PCC Relay (apple-relay): \(pccNet)
         - countryd: present=\(snapshot.countrydPresent), locked=\(snapshot.countrydLocked), combined=\(combined), wifi=\(wifi), geoIP=\(geoIP)
         - GeoServices DirectReadConfigStore: \(snapshot.geoServicesCountryCode ?? "cleared")
         """
@@ -1574,6 +1648,8 @@ enum RegionDiagnosticsReader {
         pepGcc: String?,
         mapsTileReachable: Bool? = nil,
         siriReachable: Bool? = nil,
+        pccRelayReachable: Bool? = nil,
+        fakeIPDetected: Bool = false,
         proxyMode: ProxyModeKind = .directOrRouter
     ) -> RegionDiagnosticsSnapshot {
         let globalLocale = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleLocale"] as? String
@@ -1614,6 +1690,8 @@ enum RegionDiagnosticsReader {
             tileGroupStatus: tileStatus,
             mapsTileReachable: mapsTileReachable,
             siriReachable: siriReachable,
+            pccRelayReachable: pccRelayReachable,
+            fakeIPDetected: fakeIPDetected,
             proxyMode: proxyMode,
             osVersionString: ProcessInfo.processInfo.operatingSystemVersionString
         )

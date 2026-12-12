@@ -6,12 +6,38 @@ import MapKit
 import QuartzCore
 import SystemConfiguration
 
-private let appVersionString = "1.4.0-beta.2"
-private let appAgent = "MacGPS/1.4.0-beta.2 (macOS desktop map picker)"
+private let appVersionString = "1.4.0-beta.3"
+private let appAgent = "MacGPS/1.4.0-beta.3 (macOS desktop map picker)"
 private let projectGitHubURL = URL(string: "https://github.com/chuupiAye/macgps")!
 private let defaultSpanMeters: CLLocationDistance = 22_000 // District-level (区级) default view
 
 enum SystemNetworkInspector {
+    /// Checks whether DNS resolves Apple AI/relay hosts into Clash/Mihomo's Fake-IP pool (198.18.0.0/15).
+    static func detectFakeIP(hosts: [String] = ["guzzoni.apple.com", "cp4.cloudflare.com", "apple-relay.cloudflare.com"]) -> Bool {
+        for host in hosts {
+            var hints = addrinfo()
+            hints.ai_family = AF_INET
+            hints.ai_socktype = SOCK_STREAM
+            var result: UnsafeMutablePointer<addrinfo>?
+            if getaddrinfo(host, nil, &hints, &result) == 0, let first = result {
+                defer { freeaddrinfo(first) }
+                var ptr: UnsafeMutablePointer<addrinfo>? = first
+                while let cur = ptr {
+                    if let addr = cur.pointee.ai_addr {
+                        var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                        if getnameinfo(addr, cur.pointee.ai_addrlen, &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                            if ProxyModeClassifier.isFakeIPv4(String(cString: buf)) {
+                                return true
+                            }
+                        }
+                    }
+                    ptr = cur.pointee.ai_next
+                }
+            }
+        }
+        return false
+    }
+
     static func detectProxyMode() -> ProxyModeKind {
         var http = false
         var https = false
@@ -930,7 +956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         statusTitleLabel.lineBreakMode = .byTruncatingTail
 
         statusDetailLabel = makeWrappingLabel("", size: 11, color: .secondaryLabelColor)
-        statusDetailLabel.isSelectable = true
+        statusDetailLabel.isSelectable = false
 
         statusDetailScroll = NSScrollView()
         statusDetailScroll.translatesAutoresizingMaskIntoConstraints = false
@@ -1831,6 +1857,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         cancelSearch()
         hideResults()
         window.makeFirstResponder(nil)
+        NSCursor.arrow.set()
         applySelectionToUI(
             LocationPoint(lat: wgs.lat, lon: wgs.lon, name: "地图选点"),
             moveMap: false,
@@ -1862,6 +1889,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         cancelSearch()
         hideResults()
         window.makeFirstResponder(nil)
+        NSCursor.arrow.set()
         applySelectionToUI(place.point, moveMap: true, fly: true, persist: true)
     }
 
@@ -2391,6 +2419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 }
             }
         }
+        NSCursor.arrow.set()
     }
 
     func controlTextDidChange(_ obj: Notification) {
@@ -2987,7 +3016,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         return (removed, failed, closedMaps)
     }
 
-    /// Runs lightweight parallel HTTPS probes for Apple GeoIP (pep/gcc), international Apple Maps tiles, and Siri AI.
+    /// Runs lightweight parallel HTTPS probes for Apple GeoIP (pep/gcc), international Apple Maps tiles, Siri AI, PCC relay, and Fake-IP detection.
     private func runNetworkProbes(
         timeout: TimeInterval,
         trackForDiagnostics: Bool = false,
@@ -3000,6 +3029,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         var pepErr: String?
         var mapsOK = false
         var siriOK = false
+        var pccCloudflareOK = false
+        var pccFastlyOK = false
+        var fakeIP = false
         var finished = false
         var createdTasks: [URLSessionDataTask] = []
 
@@ -3008,6 +3040,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             req.httpMethod = method
             req.setValue(appAgent, forHTTPHeaderField: "User-Agent")
             return req
+        }
+
+        // 0. Check DNS for Clash/Mihomo Fake-IP range (198.18.0.0/15) on background queue
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let detected = SystemNetworkInspector.detectFakeIP()
+            lock.lock()
+            fakeIP = detected
+            lock.unlock()
+            group.leave()
         }
 
         // 1. pep/gcc
@@ -3041,7 +3083,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         }
         createdTasks.append(mapsTask)
 
-        // 3. Siri / Apple Intelligence endpoint reachability
+        // 3. Siri backend reachability
         group.enter()
         let siriTask = searchSession.dataTask(with: makeReq("https://guzzoni.apple.com/", method: "HEAD")) { _, response, error in
             lock.lock()
@@ -3050,6 +3092,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             group.leave()
         }
         createdTasks.append(siriTask)
+
+        // 4. Apple Intelligence Private Cloud Compute (OHTTP relay) reachability
+        group.enter()
+        let pccCFTask = searchSession.dataTask(with: makeReq("https://apple-relay.cloudflare.com/", method: "HEAD")) { _, response, error in
+            lock.lock()
+            pccCloudflareOK = (error == nil && response is HTTPURLResponse)
+            lock.unlock()
+            group.leave()
+        }
+        createdTasks.append(pccCFTask)
+
+        group.enter()
+        let pccFastlyTask = searchSession.dataTask(with: makeReq("https://apple-relay.fastly-edge.com/", method: "HEAD")) { _, response, error in
+            lock.lock()
+            pccFastlyOK = (error == nil && response is HTTPURLResponse)
+            lock.unlock()
+            group.leave()
+        }
+        createdTasks.append(pccFastlyTask)
 
         if trackForDiagnostics {
             activeDiagTasks.forEach { $0.cancel() }
@@ -3065,6 +3126,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 pepGcc: pepCode,
                 mapsTileReachable: mapsOK,
                 siriReachable: siriOK,
+                pccRelayReachable: pccCloudflareOK || pccFastlyOK,
+                fakeIPDetected: fakeIP,
                 proxyMode: proxyMode
             )
             let errCopy = pepErr
@@ -3135,7 +3198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             badgeLbl.alignment = .right
             badgeLbl.setContentHuggingPriority(.required, for: .horizontal)
             let valLbl = makeWrappingLabel("—", size: 11, color: .secondaryLabelColor)
-            valLbl.isSelectable = true
+            valLbl.isSelectable = false
 
             row.addSubview(nameLbl)
             row.addSubview(badgeLbl)
@@ -3165,7 +3228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         let (localeRow, localeVal, localeBadge) = makeDiagRow(title: "1. 系统语言与地区（AppleLocale）")
         let (pepRow, pepVal, pepBadge) = makeDiagRow(title: "2. Apple 出口 IP（pep/gcc）")
         let (geoRow, geoVal, geoBadge) = makeDiagRow(title: "3. 国际地图与瓦片缓存（GeoServices）")
-        let (proxyRow, proxyVal, proxyBadge) = makeDiagRow(title: "4. 代理模式与 Siri AI（TUN / guzzoni）")
+        let (proxyRow, proxyVal, proxyBadge) = makeDiagRow(title: "4. 代理模式、Siri 与 PCC 中继（TUN / Fake-IP）")
         let (countrydRow, countrydVal, countrydBadge) = makeDiagRow(title: "5. 底层国家码缓存（countryd）")
 
         diagLocaleValue = localeVal
@@ -3197,7 +3260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         let adviceWell = TranslucentWellView(cornerRadius: 12)
         let adviceLabel = makeWrappingLabel("正在分析环境状态…", size: 11, color: .secondaryLabelColor)
-        adviceLabel.isSelectable = true
+        adviceLabel.isSelectable = false
         diagAdviceLabel = adviceLabel
         adviceWell.addSubview(adviceLabel)
         NSLayoutConstraint.activate([
@@ -3361,6 +3424,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             pepGcc: nil,
             mapsTileReachable: nil,
             siriReachable: nil,
+            pccRelayReachable: nil,
+            fakeIPDetected: false,
             proxyMode: proxyMode
         )
         lastDiagnosticsSnapshot = initialSnap
@@ -3373,6 +3438,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 pepGcc: probes.pepGcc,
                 mapsTileReachable: probes.mapsTileReachable,
                 siriReachable: probes.siriReachable,
+                pccRelayReachable: probes.pccRelayReachable,
+                fakeIPDetected: probes.fakeIPDetected,
                 proxyMode: probes.proxyMode
             )
             self.lastDiagnosticsSnapshot = updated
@@ -3454,25 +3521,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             diagGeoBadge?.textColor = .secondaryLabelColor
         }
 
-        // 4. Proxy mode & Siri AI
+        // 4. Proxy mode, Siri AI & PCC Relay
         let siriDesc: String
+        let pccDesc: String
         if probesLoading {
-            siriDesc = "正在测 Siri 连通性…"
-        } else if snap.siriReachable == true {
-            siriDesc = "Siri (guzzoni) 连通"
+            siriDesc = "正在测 Siri 与 PCC 中继…"
+            pccDesc = ""
         } else {
-            siriDesc = "Siri (guzzoni) 不可达"
+            siriDesc = snap.siriReachable == true ? "Siri 连通" : "Siri 不可达"
+            pccDesc = snap.pccRelayReachable == true ? " · PCC 中继连通" : " · PCC 中继不可达"
         }
-        diagProxyValue?.stringValue = "\(snap.proxyMode.label) · \(siriDesc)"
+        let fakeIPDesc = (!probesLoading && snap.fakeIPDetected) ? " · 检测到 Fake-IP" : ""
+        diagProxyValue?.stringValue = "\(snap.proxyMode.label) · \(siriDesc)\(pccDesc)\(fakeIPDesc)"
         if snap.proxyMode == .systemProxyOnly {
             diagProxyBadge?.stringValue = "⚠ 未开 TUN"
             diagProxyBadge?.textColor = .systemOrange
-        } else if snap.siriReachable == false {
-            diagProxyBadge?.stringValue = "⚠ Siri 不通"
+        } else if snap.siriReachable == false || snap.pccRelayReachable == false {
+            diagProxyBadge?.stringValue = "⚠ Siri/PCC 不通"
             diagProxyBadge?.textColor = .systemOrange
         } else if probesLoading {
             diagProxyBadge?.stringValue = "检测中…"
             diagProxyBadge?.textColor = .secondaryLabelColor
+        } else if snap.fakeIPDetected {
+            diagProxyBadge?.stringValue = "⚠ 含 Fake-IP"
+            diagProxyBadge?.textColor = .systemOrange
         } else {
             diagProxyBadge?.stringValue = snap.proxyMode == .tunActive ? "✓ TUN 正常" : "✓ 连通正常"
             diagProxyBadge?.textColor = .systemGreen
