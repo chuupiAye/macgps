@@ -502,4 +502,44 @@ test("v1.4.0-beta.4 helper partial-restore parsing, osascript error cleanup, and
     expect(rules.contains("云上贵州"), "documents iCloud proxy caveat")
 }
 
+test("v1.4.0-beta.5 AI Agent troubleshooting prompt packages sanitized diagnostics, errors, preflight warnings, and safety boundaries") {
+    let snap = RegionDiagnosticsSnapshot(
+        localeIdentifier: "zh-Hans_US",
+        systemRegionCode: "US",
+        pepGcc: "US",
+        countrydCombined: ["US"],
+        countrydWiFi: ["US"],
+        countrydGeoIP: ["US"],
+        countrydLocked: true,
+        countrydPresent: true,
+        geoServicesCountryCode: "US",
+        tileGroupStatus: .missing,
+        mapsTileReachable: false,
+        siriReachable: false,
+        pccRelayReachable: false,
+        fakeIPDetected: true,
+        proxyMode: .systemProxyOnly,
+        osVersionString: "Version 26.2"
+    )
+    let ctx = AITroubleshootingContext(
+        appVersion: "1.4.0-beta.5",
+        architecture: "Apple Silicon (arm64)",
+        syncCountryEnabled: true,
+        targetCountryPreference: "AUTO",
+        resolvedTargetCountry: "US",
+        lastOperationAction: "applied",
+        recentErrorTitle: "定位已恢复 · 国家码解锁失败",
+        recentErrorDetail: "无法解锁 countryCodeCache.plist",
+        preflightWarnings: ["检测到仅开启了系统 HTTP/SOCKS 代理（未开 TUN / 增强模式）"]
+    )
+    let prompt = RegionDiagnosticsReader.aiAgentTroubleshootingPrompt(for: snap, context: ctx)
+    expect(prompt.contains("1.4.0-beta.5") && prompt.contains("Apple Silicon (arm64)"), "includes version and arch")
+    expect(prompt.contains("定位已恢复 · 国家码解锁失败") && prompt.contains("无法解锁 countryCodeCache.plist"), "includes recent error title & detail")
+    expect(prompt.contains("未开 TUN / 增强模式"), "includes preflight warning")
+    expect(prompt.contains("/var/db/mac-location-preferences-probe/") && prompt.contains("/private/var/db/com.apple.countryd/countryCodeCache.plist"), "includes MacGPS paths & backup safety rule")
+    expect(prompt.contains("scutil --proxy") && prompt.contains("dig +short apple-relay.mask.apple-dns.net") && prompt.contains("ls -lO"), "includes safe read-only verification commands")
+    expect(prompt.contains("严禁删除") && prompt.contains("With You"), "includes safety red lines")
+    expect(prompt.contains("Fake-IP: detected") && prompt.contains("PCC Relay (apple-relay): FAIL"), "includes live probe snapshot")
+}
+
 print("\(passed) UI logic tests passed.")
