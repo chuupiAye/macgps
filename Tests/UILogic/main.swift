@@ -324,7 +324,8 @@ test("v1.4.0-beta.2 pre-flight guard, proxy mode classifier, locale helper, tile
 
     // Proxy mode classification
     expect(ProxyModeClassifier.classify(httpEnabled: true, httpsEnabled: true, socksEnabled: false, pacEnabled: false, activeIPv4UtunCount: 0) == .systemProxyOnly, "HTTP without utun -> systemProxyOnly")
-    expect(ProxyModeClassifier.classify(httpEnabled: true, httpsEnabled: true, socksEnabled: false, pacEnabled: false, activeIPv4UtunCount: 1) == .tunActive, "HTTP + utun -> tunActive")
+    expect(ProxyModeClassifier.classify(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, activeIPv4UtunCount: 1) == .tunActive, "utun only -> tunActive")
+    expect(ProxyModeClassifier.classify(httpEnabled: true, httpsEnabled: true, socksEnabled: false, pacEnabled: false, activeIPv4UtunCount: 1) == .tunAndSystemProxy, "HTTP + utun -> tunAndSystemProxy")
     expect(ProxyModeClassifier.classify(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, activeIPv4UtunCount: 0) == .directOrRouter, "neither -> directOrRouter")
 
     // Locale helper preserves UI language while switching region
@@ -571,6 +572,48 @@ test("v1.4.0-beta.6 Siri ChatGPT extension probe, advice, report, and OpenAI/Sir
     expect(advice.contains("ChatGPT") && advice.contains("api.openai.com") && advice.contains("SiriPreferenceExtension"), "surfaces ChatGPT extension advice")
     let report = RegionDiagnosticsReader.diagnosticReportText(for: gptBlockedSnap, appVersion: "1.4.0-beta.6", architecture: "Apple Silicon (arm64)")
     expect(report.contains("ChatGPT (openai): FAIL"), "diagnostic report prints ChatGPT probe status")
+}
+
+test("v1.4.0-beta.7 detects Surge dual TUN+SystemProxy, AMFI boot-args bypass, RegionSpoof language mismatch, and wloc/PCC prompt checks") {
+    let dualProbes = NetworkProbeResults(pepGcc: "US", mapsTileReachable: true, siriReachable: true, pccRelayReachable: true, chatgptReachable: true, proxyMode: .tunAndSystemProxy)
+    expect(RegionDiagnosticsReader.assessPreflight(targetCountry: "US", probes: dualProbes) == .safe, "TUN+SystemProxy does not block Maps preflight")
+
+    let pccTrapSnap = RegionDiagnosticsSnapshot(
+        localeIdentifier: "zh-Hans_US",
+        systemRegionCode: "US",
+        pepGcc: "US",
+        countrydCombined: ["US"],
+        countrydWiFi: ["US"],
+        countrydGeoIP: ["US"],
+        countrydLocked: true,
+        countrydPresent: true,
+        geoServicesCountryCode: "US",
+        tileGroupStatus: .international,
+        mapsTileReachable: true,
+        siriReachable: false,
+        pccRelayReachable: false,
+        chatgptReachable: false,
+        fakeIPDetected: false,
+        proxyMode: .tunAndSystemProxy,
+        osVersionString: "Version 27.3",
+        amfiBypassDetected: true,
+        hasRegionSpoofKext: true,
+        primaryLanguage: "zh-Hans-CN"
+    )
+    let advice = RegionDiagnosticsReader.adviceText(for: pccTrapSnap)
+    expect(advice.contains("amfi_get_out_of_my_way=1"), "warns on AMFI bypass boot-arg")
+    expect(advice.contains("RegionSpoof.kext") && advice.contains("perapp-zh"), "warns on non-English global language with RegionSpoof")
+    expect(advice.contains("Surge") && advice.contains("增强模式"), "warns on simultaneous TUN + System Proxy when PCC fails")
+    expect(advice.contains("32001") && advice.contains("wloc"), "surfaces rate-limit and wloc MITM reminders")
+
+    let report = RegionDiagnosticsReader.diagnosticReportText(for: pccTrapSnap, appVersion: "1.4.0-beta.7", architecture: "Apple Silicon (arm64)")
+    expect(report.contains("RegionSpoof.kext (enableMacosAI): present") && report.contains("amfi_get_out_of_my_way=1"), "report includes RegionSpoof and AMFI warning")
+
+    let prompt = RegionDiagnosticsReader.aiAgentTroubleshootingPrompt(
+        for: pccTrapSnap,
+        context: AITroubleshootingContext(appVersion: "1.4.0-beta.7", architecture: "Apple Silicon (arm64)", syncCountryEnabled: true, targetCountryPreference: "AUTO")
+    )
+    expect(prompt.contains("nvram boot-args") && prompt.contains("wloc") && prompt.contains("install.sh pcc") && prompt.contains("privatecloudcomputed"), "AI prompt covers video & enableMacosAI troubleshooting checklist")
 }
 
 print("\(passed) UI logic tests passed.")
