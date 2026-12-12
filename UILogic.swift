@@ -576,16 +576,85 @@ enum ChinaCoordinateTransform {
     private static let a = 6378245.0
     private static let ee = 0.00669342162296594323
 
-    /// Returns true for mainland China, excluding Hong Kong, Macau, and Taiwan where GCJ-02 shift does not apply.
+    /// Ray-casting point-in-polygon check (vertices as (lat, lon)).
+    static func pointInPolygon(lat: Double, lon: Double, polygon: [(Double, Double)]) -> Bool {
+        guard polygon.count >= 3 else { return false }
+        var inside = false
+        var j = polygon.count - 1
+        for i in 0..<polygon.count {
+            let yi = polygon[i].0, xi = polygon[i].1
+            let yj = polygon[j].0, xj = polygon[j].1
+            let intersects = ((yi > lat) != (yj > lat))
+                && (lon < (xj - xi) * (lat - yi) / (yj - yi) + xi)
+            if intersects { inside.toggle() }
+            j = i
+        }
+        return inside
+    }
+
+    // Simplified Hong Kong SAR polygon tracing Deep Bay / Shenzhen River / Mirs Bay (keeps Shenzhen Futian/Nanshan/Luohu in Mainland China).
+    static let hongKongPolygon: [(Double, Double)] = [
+        (22.460, 113.970), (22.505, 114.070), (22.525, 114.115), (22.540, 114.225),
+        (22.500, 114.440), (22.140, 114.320), (22.150, 113.900), (22.250, 113.830),
+        (22.420, 113.920),
+    ]
+
+    // Simplified Macau SAR polygon (keeps Zhuhai Gongbei & Hengqin in Mainland China).
+    static let macauPolygon: [(Double, Double)] = [
+        (22.214, 113.540), (22.214, 113.560), (22.185, 113.565), (22.165, 113.596),
+        (22.110, 113.592), (22.112, 113.550), (22.148, 113.547), (22.165, 113.545),
+        (22.185, 113.532),
+    ]
+
+    // Simplified Taiwan + Penghu polygon.
+    static let taiwanPolygon: [(Double, Double)] = [
+        (25.320, 121.550), (25.050, 122.050), (22.700, 121.550), (21.850, 120.850),
+        (22.550, 120.150), (23.550, 119.350), (24.450, 120.550), (25.150, 121.250),
+    ]
+
+    // Simplified Hainan Island polygon.
+    static let hainanPolygon: [(Double, Double)] = [
+        (20.150, 110.950), (18.100, 110.600), (18.100, 108.600), (19.950, 109.000),
+    ]
+
+    // Simplified Mainland China polygon excluding neighboring countries (Korea, Japan/Okinawa, Mongolia, Vietnam, etc.).
+    static let mainlandChinaPolygon: [(Double, Double)] = [
+        (53.56, 123.30), (51.50, 126.90), (48.40, 134.80), (45.05, 133.15),
+        (42.45, 130.65), (41.95, 128.10), (41.40, 126.50), (39.80, 124.20),
+        (38.65, 121.15), (37.55, 122.75), (35.50, 120.30), (31.20, 122.40),
+        (27.50, 121.20), (24.30, 118.40), (22.50, 115.20), (21.70, 112.80),
+        (20.20, 110.50), (20.20, 109.75), (21.45, 108.15), (22.60, 106.75),
+        (22.45, 103.95), (21.15, 101.60), (21.95, 99.95),  (24.00, 97.55),
+        (28.20, 97.35),  (27.70, 92.00),  (27.95, 86.90),  (30.20, 81.00),
+        (34.50, 78.20),  (36.90, 74.80),  (39.50, 73.50),  (42.20, 80.20),
+        (45.20, 82.00),  (49.20, 87.30),  (45.00, 91.00),  (42.60, 96.40),
+        (41.60, 105.00), (43.50, 111.90), (45.00, 116.50), (46.80, 119.90),
+        (48.00, 115.60), (49.90, 116.70), (52.50, 120.20),
+    ]
+
+    static func isInHongKong(lat: Double, lon: Double) -> Bool {
+        (22.13...22.55).contains(lat) && (113.82...114.45).contains(lon)
+            && pointInPolygon(lat: lat, lon: lon, polygon: hongKongPolygon)
+    }
+
+    static func isInMacau(lat: Double, lon: Double) -> Bool {
+        (22.10...22.22).contains(lat) && (113.52...113.60).contains(lon)
+            && pointInPolygon(lat: lat, lon: lon, polygon: macauPolygon)
+    }
+
+    static func isInTaiwan(lat: Double, lon: Double) -> Bool {
+        (21.80...25.35).contains(lat) && (119.30...122.10).contains(lon)
+            && pointInPolygon(lat: lat, lon: lon, polygon: taiwanPolygon)
+    }
+
+    /// Returns true for mainland China, accurately excluding Hong Kong, Macau, Taiwan, and neighboring countries.
     static func isInMainlandChina(lat: Double, lon: Double) -> Bool {
-        guard (18.0...53.6).contains(lat), (73.5...135.1).contains(lon) else { return false }
-        // Exclude Hong Kong
-        if (22.13...22.56).contains(lat), (113.82...114.45).contains(lon) { return false }
-        // Exclude Macau
-        if (22.10...22.22).contains(lat), (113.52...113.60).contains(lon) { return false }
-        // Exclude Taiwan
-        if (21.80...25.40).contains(lat), (119.30...122.10).contains(lon) { return false }
-        return true
+        guard (18.0...53.6).contains(lat), (73.4...135.1).contains(lon) else { return false }
+        if isInHongKong(lat: lat, lon: lon) || isInMacau(lat: lat, lon: lon) || isInTaiwan(lat: lat, lon: lon) {
+            return false
+        }
+        if pointInPolygon(lat: lat, lon: lon, polygon: hainanPolygon) { return true }
+        return pointInPolygon(lat: lat, lon: lon, polygon: mainlandChinaPolygon)
     }
 
     static func wgs84ToGcj02(lat: Double, lon: Double) -> (lat: Double, lon: Double) {
@@ -1143,6 +1212,18 @@ enum LocationUILogic {
             return .failure("无法自动发起重启（错误码 \(status)）。请点击屏幕左上角  →「重新启动…」手动重启。")
         }
     }
+
+    /// Strips osascript wrapper prefixes such as "0:123: execution error: ... (1)" before displaying errors to users.
+    static func cleanPrivilegedError(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = s.range(of: #"^\d+:\d+:\s*execution error:\s*"#, options: .regularExpression) {
+            s.removeSubrange(range)
+        }
+        if let tail = s.range(of: #"\s*\(\d+\)$"#, options: .regularExpression) {
+            s.removeSubrange(tail)
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 // MARK: - v1.4 Beta: Country Code Sync, Helper Response Parsing & Environment Diagnostics
@@ -1180,41 +1261,51 @@ struct CountryCodePreset: Equatable {
 }
 
 enum CoordinateCountryResolver {
-    /// Offline heuristic fallback for common destinations when CLGeocoder is unavailable or slow.
-    static func fallbackCountryCode(lat: Double, lon: Double) -> String {
-        // Hong Kong & Macau
-        if (22.15...22.56).contains(lat) && (113.82...114.45).contains(lon) { return "HK" }
-        if (22.10...22.22).contains(lat) && (113.52...113.60).contains(lon) { return "MO" }
-        // Taiwan
-        if (21.85...25.35).contains(lat) && (119.30...122.05).contains(lon) { return "TW" }
-        // Singapore
-        if (1.15...1.48).contains(lat) && (103.60...104.10).contains(lon) { return "SG" }
-        // Japan
-        if (24.0...45.6).contains(lat) && (122.9...146.0).contains(lon) { return "JP" }
-        // South Korea
-        if (33.1...38.6).contains(lat) && (124.6...130.9).contains(lon) { return "KR" }
-        // United Kingdom
-        if (49.8...60.9).contains(lat) && (-8.6...1.8).contains(lon) { return "GB" }
-        // Germany
-        if (47.2...55.1).contains(lat) && (5.8...15.1).contains(lon) { return "DE" }
-        // France
-        if (41.3...51.1).contains(lat) && (-5.2...9.6).contains(lon) { return "FR" }
-        // Australia
-        if (-44.0...(-10.0)).contains(lat) && (112.0...154.0).contains(lon) { return "AU" }
-        // United States (contiguous + Alaska + Hawaii)
-        if ((24.4...49.4).contains(lat) && (-125.0...(-66.8)).contains(lon))
-            || ((51.2...71.5).contains(lat) && (-179.2...(-129.9)).contains(lon))
+    /// Conservative offline fallback for common preset destinations when CLGeocoder is unavailable.
+    /// Returns nil for unrecognized/ambiguous locations instead of guessing "US".
+    static func fallbackCountryCode(lat: Double, lon: Double) -> String? {
+        // 1. Hong Kong, Macau, Taiwan, Mainland China (polygon-accurate so Shenzhen/Shenyang stay CN)
+        if ChinaCoordinateTransform.isInHongKong(lat: lat, lon: lon) { return "HK" }
+        if ChinaCoordinateTransform.isInMacau(lat: lat, lon: lon) { return "MO" }
+        if ChinaCoordinateTransform.isInTaiwan(lat: lat, lon: lon) { return "TW" }
+        if ChinaCoordinateTransform.isInMainlandChina(lat: lat, lon: lon) { return "CN" }
+
+        // 2. Singapore
+        if (1.15...1.48).contains(lat) && (103.60...104.08).contains(lon) { return "SG" }
+        // 3. South Korea (checked strictly BEFORE Japan to avoid overlap)
+        if (33.1...38.6).contains(lat) && (124.6...129.6).contains(lon) { return "KR" }
+        // 4. Japan (main archipelago east of Korea + Ryukyu/Okinawa)
+        if ((30.0...45.6).contains(lat) && (129.65...146.0).contains(lon))
+            || ((24.0...29.9).contains(lat) && (122.9...131.5).contains(lon)) {
+            return "JP"
+        }
+        // 5. United Kingdom (excludes Ireland / Dublin west of -5.8 unless Northern Ireland)
+        if ((49.9...60.9).contains(lat) && (-5.75...1.8).contains(lon))
+            || ((54.05...55.35).contains(lat) && (-8.2...(-5.4)).contains(lon)) {
+            return "GB"
+        }
+        // 6. Germany (trimmed to avoid Zurich / Prague / Luxembourg)
+        if (47.55...54.9).contains(lat) && (6.25...14.2).contains(lon) { return "DE" }
+        // 7. Australia
+        if (-43.8...(-10.5)).contains(lat) && (113.0...153.8).contains(lon) { return "AU" }
+        // 8. Canada (north of 49th parallel + Southern Ontario / Quebec corridor)
+        if ((49.02...83.2).contains(lat) && (-141.0...(-52.5)).contains(lon))
+            || ((43.2...49.02).contains(lat) && (-82.5...(-76.2)).contains(lon))
+            || ((45.02...49.02).contains(lat) && (-76.2...(-67.0)).contains(lon)) {
+            return "CA"
+        }
+        // 9. United States (contiguous + Alaska + Hawaii, avoiding Mexico/Canada overlap)
+        if ((24.5...49.0).contains(lat) && (-124.8...(-66.9)).contains(lon)
+            && !((24.5...32.5).contains(lat) && (-117.5...(-105.0)).contains(lon))
+            && !((24.5...25.8).contains(lat) && (-105.0...(-97.2)).contains(lon)))
+            || ((51.2...71.5).contains(lat) && (-179.2...(-141.0)).contains(lon))
             || ((18.9...22.3).contains(lat) && (-160.3...(-154.7)).contains(lon)) {
             return "US"
         }
-        // Canada
-        if (41.7...83.2).contains(lat) && (-141.0...(-52.5)).contains(lon) { return "CA" }
-        // Mainland China
-        if ChinaCoordinateTransform.isInMainlandChina(lat: lat, lon: lon) { return "CN" }
-        return "US"
+        return nil
     }
 
-    static func resolve(preference: String, geocodedISO: String?, lat: Double, lon: Double) -> String {
+    static func resolve(preference: String, geocodedISO: String?, lat: Double, lon: Double) -> String? {
         let pref = CountryCodePreset.normalizedPreference(preference)
         if pref != CountryCodePreset.autoCode { return pref }
         if let iso = geocodedISO?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
@@ -1224,15 +1315,29 @@ enum CoordinateCountryResolver {
         return fallbackCountryCode(lat: lat, lon: lon)
     }
 
-    /// Returns the country code to lock when overseas sync is enabled, or nil when AUTO resolves to CN
-    /// so mainland China selections stay GPS-only instead of unnecessarily locking countryd to CN.
-    static func effectiveSyncTarget(preference: String, geocodedISO: String?, lat: Double, lon: Double) -> String? {
+    enum SyncTargetDecision: Equatable {
+        case sync(String)
+        case skipMainlandChina
+        case unknown
+    }
+
+    /// Evaluates what overseas country sync should do for a given point & preference.
+    static func evaluateSyncTarget(preference: String, geocodedISO: String?, lat: Double, lon: Double) -> SyncTargetDecision {
         let pref = CountryCodePreset.normalizedPreference(preference)
-        let resolved = resolve(preference: pref, geocodedISO: geocodedISO, lat: lat, lon: lon)
-        if pref == CountryCodePreset.autoCode && resolved == "CN" {
-            return nil
+        guard let resolved = resolve(preference: pref, geocodedISO: geocodedISO, lat: lat, lon: lon) else {
+            return .unknown
         }
-        return resolved
+        if pref == CountryCodePreset.autoCode && resolved == "CN" {
+            return .skipMainlandChina
+        }
+        return .sync(resolved)
+    }
+
+    static func effectiveSyncTarget(preference: String, geocodedISO: String?, lat: Double, lon: Double) -> String? {
+        if case .sync(let cc) = evaluateSyncTarget(preference: preference, geocodedISO: geocodedISO, lat: lat, lon: lon) {
+            return cc
+        }
+        return nil
     }
 }
 
@@ -1245,8 +1350,15 @@ enum CountrySyncOutcome: Equatable {
 }
 
 struct ParsedHelperOutcome: Equatable {
-    let baseAction: String // "applied", "restored", "nothing"
+    let baseAction: String // "applied", "restored", "nothing", "location_error"
+    let locationError: String?
     let country: CountrySyncOutcome
+
+    init(baseAction: String, locationError: String? = nil, country: CountrySyncOutcome) {
+        self.baseAction = baseAction
+        self.locationError = locationError
+        self.country = country
+    }
 }
 
 enum HelperResponseParser {
@@ -1254,25 +1366,37 @@ enum HelperResponseParser {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let parts = trimmed.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-        let base = parts[0]
-        guard ["applied", "restored", "nothing"].contains(base) else { return nil }
+        let first = parts[0]
+
+        let base: String
+        let locErr: String?
+        if first.hasPrefix("location_error:") {
+            base = "location_error"
+            locErr = String(first.dropFirst("location_error:".count))
+        } else if ["applied", "restored", "nothing"].contains(first) {
+            base = first
+            locErr = nil
+        } else {
+            return nil
+        }
+
         guard parts.count == 2 else {
-            return ParsedHelperOutcome(baseAction: base, country: .none)
+            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .none)
         }
         let suffix = parts[1]
         if suffix.hasPrefix("country_applied:") {
             let code = String(suffix.dropFirst("country_applied:".count))
-            return ParsedHelperOutcome(baseAction: base, country: .applied(code))
+            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .applied(code))
         }
         if suffix == "country_restored" {
-            return ParsedHelperOutcome(baseAction: base, country: .restored)
+            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .restored)
         }
         if suffix == "country_skipped_missing" {
-            return ParsedHelperOutcome(baseAction: base, country: .skippedMissing)
+            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .skippedMissing)
         }
         if suffix.hasPrefix("country_error:") {
             let err = String(suffix.dropFirst("country_error:".count))
-            return ParsedHelperOutcome(baseAction: base, country: .error(err))
+            return ParsedHelperOutcome(baseAction: base, locationError: locErr, country: .error(err))
         }
         return nil
     }
@@ -1385,10 +1509,6 @@ enum RegionLocaleHelper {
 
     # --- Apple 地图与定位（去除高德标 / 防止黑格）---
     DOMAIN-SUFFIX,ls.apple.com,PROXY
-    DOMAIN-SUFFIX,gspe1-ssl.ls.apple.com,PROXY
-    DOMAIN-SUFFIX,gspe19-ssl.ls.apple.com,PROXY
-    DOMAIN-SUFFIX,gspe35-ssl.ls.apple.com,PROXY
-    DOMAIN-SUFFIX,gspe79-ssl.ls.apple.com,PROXY
 
     # --- Apple News ---
     DOMAIN-SUFFIX,news-edge.apple.com,PROXY
@@ -1397,7 +1517,7 @@ enum RegionLocaleHelper {
     # --- Siri 与 Apple Intelligence 私有云计算 (PCC / OHTTP 中继) ---
     DOMAIN,guzzoni.apple.com,PROXY
     DOMAIN-SUFFIX,smoot.apple.com,PROXY
-    DOMAIN-KEYWORD,siri,PROXY
+    DOMAIN-SUFFIX,siri.apple.com,PROXY
     DOMAIN-SUFFIX,cp4.cloudflare.com,PROXY
     DOMAIN-SUFFIX,apple-relay.apple.com,PROXY
     DOMAIN-SUFFIX,apple-relay.cloudflare.com,PROXY
@@ -1409,6 +1529,8 @@ enum RegionLocaleHelper {
     DOMAIN-SUFFIX,mask-api.fe.apple-dns.net,PROXY
     DOMAIN-SUFFIX,mask.apple-dns.net,PROXY
     DOMAIN-SUFFIX,mask-t.apple-dns.net,PROXY
+
+    # --- iCloud 网关（注：云上贵州国区 Apple ID 如需保持 iCloud 同步直连，可注释以下两行）---
     DOMAIN-SUFFIX,gateway.icloud.com,PROXY
     DOMAIN-SUFFIX,apple-cloudkit.com,PROXY
 

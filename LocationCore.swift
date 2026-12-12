@@ -321,31 +321,29 @@ enum CountryCodePatcher {
 
         var replaced = 0
         if let objects = root["$objects"] as? NSMutableArray {
-            var indices = Set<Int>()
+            var codeIndices = Set<Int>()
+            var timestampIndices = Set<Int>()
             for i in 0..<objects.count {
-                if let dict = objects[i] as? NSDictionary,
-                   let ccIdx = extractUID(dict["CountryCode"]),
+                guard let dict = objects[i] as? NSDictionary else { continue }
+                if let ccIdx = extractUID(dict["CountryCode"]),
                    ccIdx > 0, ccIdx < objects.count,
                    let s = objects[ccIdx] as? String, isValidCountryCode(s) {
-                    indices.insert(ccIdx)
-                }
-            }
-            if indices.isEmpty {
-                for i in 0..<objects.count {
-                    if let s = objects[i] as? String, isValidCountryCode(s) {
-                        indices.insert(i)
+                    codeIndices.insert(ccIdx)
+                    if let tsIdx = extractUID(dict["Timestamp"]),
+                       tsIdx > 0, tsIdx < objects.count {
+                        timestampIndices.insert(tsIdx)
                     }
                 }
             }
-            for idx in indices.sorted() {
+            for idx in codeIndices.sorted() {
                 objects[idx] = target
                 replaced += 1
             }
-            // Refresh archived NSDate timestamps so countryd treats the patched estimate as fresh.
+            // Refresh only NSDate timestamps referenced by RDEstimate entries so countryd treats estimates as fresh.
             let nowRef = Date().timeIntervalSinceReferenceDate
-            for i in 0..<objects.count {
-                if let dict = objects[i] as? NSMutableDictionary, dict["NS.time"] != nil {
-                    dict["NS.time"] = nowRef
+            for idx in timestampIndices.sorted() {
+                if let tsDict = objects[idx] as? NSMutableDictionary, tsDict["NS.time"] != nil {
+                    tsDict["NS.time"] = nowRef
                 }
             }
         } else {
@@ -455,75 +453,120 @@ protocol CountryCacheStore {
 }
 
 final class SystemCountryCacheStore: CountryCacheStore {
-    static let directoryPath = "/private/var/db/com.apple.countryd"
-    static let filePath = "/private/var/db/com.apple.countryd/countryCodeCache.plist"
-    static let fileName = "countryCodeCache.plist"
+    static let defaultDirectoryPath = "/private/var/db/com.apple.countryd"
+    static let defaultFileName = "countryCodeCache.plist"
+
+    let directoryPath: String
+    let fileName: String
+    var filePath: String { (directoryPath as NSString).appendingPathComponent(fileName) }
+
+    init(directoryPath: String = SystemCountryCacheStore.defaultDirectoryPath, fileName: String = SystemCountryCacheStore.defaultFileName) {
+        self.directoryPath = directoryPath
+        self.fileName = fileName
+    }
 
     func exists() -> Bool {
         var st = stat()
-        return lstat(Self.filePath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+        return lstat(filePath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
     }
 
     func isLocked() -> Bool {
         var st = stat()
-        guard lstat(Self.filePath, &st) == 0 else { return false }
+        guard lstat(filePath, &st) == 0 else { return false }
         return (st.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE)) != 0
     }
 
     func readBytes() throws -> Data {
+        let dirFD = open(directoryPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard dirFD >= 0 else {
+            throw AppError("系统国家码目录不存在或无法安全打开。")
+        }
+        defer { close(dirFD) }
+        let fd = openat(dirFD, fileName, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            throw AppError("系统国家码缓存文件不存在或不是常规文件。")
+        }
+        defer { close(fd) }
         var st = stat()
-        guard lstat(Self.filePath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             throw AppError("系统国家码缓存文件不存在或不是常规文件。")
         }
         guard st.st_size > 0, st.st_size <= 1_048_576 else {
             throw AppError("系统国家码缓存文件大小异常。")
         }
-        return try Data(contentsOf: URL(fileURLWithPath: Self.filePath))
+        let size = Int(st.st_size)
+        var bytes = [UInt8](repeating: 0, count: size)
+        var offset = 0
+        while offset < size {
+            let n = bytes.withUnsafeMutableBytes { buf -> Int in
+                Darwin.read(fd, buf.baseAddress!.advanced(by: offset), size - offset)
+            }
+            guard n > 0 else { throw AppError("读取系统国家码缓存失败。") }
+            offset += n
+        }
+        return Data(bytes)
     }
 
     func writeBytes(_ data: Data, lock: Bool) throws {
         var dirStat = stat()
-        guard lstat(Self.directoryPath, &dirStat) == 0, (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+        guard lstat(directoryPath, &dirStat) == 0, (dirStat.st_mode & S_IFMT) == S_IFDIR else {
             throw AppError("系统国家码目录不存在或类型异常。")
         }
-        let dirFD = open(Self.directoryPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        let dirFD = open(directoryPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard dirFD >= 0 else {
             throw AppError("无法打开系统国家码目录（errno=\(errno)）。")
         }
         defer { close(dirFD) }
 
+        var srcFD: Int32 = -1
         var fileStat = stat()
-        let fileExists = lstat(Self.filePath, &fileStat) == 0
-        if fileExists {
-            guard (fileStat.st_mode & S_IFMT) == S_IFREG else {
+        var fileExists = false
+        var unlockedOriginal = false
+        var committed = false
+
+        let opened = openat(dirFD, fileName, O_RDONLY | O_NOFOLLOW)
+        if opened >= 0 {
+            srcFD = opened
+            guard fstat(srcFD, &fileStat) == 0, (fileStat.st_mode & S_IFMT) == S_IFREG else {
+                close(srcFD)
                 throw AppError("国家码缓存路径不是常规文件，已拒绝修改。")
             }
-            if (fileStat.st_flags & UInt32(UF_IMMUTABLE)) != 0 {
-                if chflags(Self.filePath, fileStat.st_flags & ~UInt32(UF_IMMUTABLE)) != 0 {
-                    throw AppError("无法解锁国家码缓存文件（可能需要先在恢复模式关闭 SIP，errno=\(errno)）。")
+            fileExists = true
+        } else if errno != ENOENT {
+            throw AppError("无法安全打开国家码缓存文件（可能为符号链接或权限受限，errno=\(errno)）。")
+        }
+        defer {
+            if srcFD >= 0 {
+                if unlockedOriginal && !committed {
+                    _ = fchflags(srcFD, fileStat.st_flags)
                 }
+                close(srcFD)
             }
         }
+
+        if fileExists && (fileStat.st_flags & UInt32(UF_IMMUTABLE)) != 0 {
+            guard fchflags(srcFD, fileStat.st_flags & ~UInt32(UF_IMMUTABLE)) == 0 else {
+                throw AppError("无法解锁国家码缓存文件（可能受系统保护限制，errno=\(errno)）。")
+            }
+            unlockedOriginal = true
+        }
+
+        var unlockedDir = false
         if (dirStat.st_flags & UInt32(UF_IMMUTABLE)) != 0 {
-            _ = chflags(Self.directoryPath, dirStat.st_flags & ~UInt32(UF_IMMUTABLE))
+            if fchflags(dirFD, dirStat.st_flags & ~UInt32(UF_IMMUTABLE)) == 0 {
+                unlockedDir = true
+            }
         }
-        let originalDirMode = dirStat.st_mode & 0o7777
+        defer {
+            if unlockedDir { _ = fchflags(dirFD, dirStat.st_flags) }
+        }
+
         let originalFileMode: mode_t = fileExists ? (fileStat.st_mode & 0o7777) : 0o444
-        guard fchmod(dirFD, 0o755) == 0 else {
-            throw AppError("无法修改国家码目录权限（可能受系统保护限制，errno=\(errno)）。")
-        }
-        defer { _ = fchmod(dirFD, originalDirMode) }
-
-        if fileExists {
-            _ = chmod(Self.filePath, 0o644)
-        }
-
         let tempName = ".macgps-cc-" + UUID().uuidString
         let tempFD = openat(dirFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
         guard tempFD >= 0 else {
             throw AppError("无法创建国家码临时文件（errno=\(errno)）。")
         }
-        var committed = false
         defer {
             close(tempFD)
             if !committed { _ = unlinkat(dirFD, tempName, 0) }
@@ -536,19 +579,28 @@ final class SystemCountryCacheStore: CountryCacheStore {
             guard n > 0 else { throw AppError("写入国家码临时文件失败（errno=\(errno)）。") }
             offset += n
         }
-        if fileExists {
-            _ = fchown(tempFD, fileStat.st_uid, fileStat.st_gid)
+        if fileExists && srcFD >= 0 {
+            _ = fcopyfile(srcFD, tempFD, nil, copyfile_flags_t(COPYFILE_ACL | COPYFILE_XATTR))
+            if geteuid() == 0 {
+                _ = fchown(tempFD, fileStat.st_uid, fileStat.st_gid)
+            }
         }
         guard fsync(tempFD) == 0 else { throw AppError("国家码缓存落盘失败。") }
-        guard fchmod(tempFD, originalFileMode) == 0 else { throw AppError("无法恢复国家码文件只读权限。") }
-        guard renameat(dirFD, tempName, dirFD, Self.fileName) == 0 else {
+        guard fchmod(tempFD, originalFileMode) == 0 else { throw AppError("无法恢复国家码文件权限。") }
+        guard renameat(dirFD, tempName, dirFD, fileName) == 0 else {
             throw AppError("无法原子替换国家码缓存文件（errno=\(errno)）。")
         }
         committed = true
         _ = fsync(dirFD)
 
+        let postFD = openat(dirFD, fileName, O_RDONLY | O_NOFOLLOW)
+        guard postFD >= 0 else {
+            throw AppError("无法核验写入后的国家码缓存文件（errno=\(errno)）。")
+        }
+        defer { close(postFD) }
+
         if lock {
-            guard chflags(Self.filePath, UInt32(UF_IMMUTABLE)) == 0 else {
+            guard fchflags(postFD, UInt32(UF_IMMUTABLE)) == 0 else {
                 throw AppError("已写入国家码，但锁定文件失败（errno=\(errno)）。")
             }
             guard isLocked() else {
@@ -556,8 +608,8 @@ final class SystemCountryCacheStore: CountryCacheStore {
             }
         } else {
             var afterStat = stat()
-            if lstat(Self.filePath, &afterStat) == 0, (afterStat.st_flags & UInt32(UF_IMMUTABLE)) != 0 {
-                _ = chflags(Self.filePath, afterStat.st_flags & ~UInt32(UF_IMMUTABLE))
+            if fstat(postFD, &afterStat) == 0, (afterStat.st_flags & UInt32(UF_IMMUTABLE)) != 0 {
+                _ = fchflags(postFD, afterStat.st_flags & ~UInt32(UF_IMMUTABLE))
             }
         }
     }
@@ -582,19 +634,26 @@ final class CountryCacheEngine {
             return "country_skipped_missing"
         }
         let existingBackup = try backups.loadRaw(Self.backupName)
-        let baseData: Data
+        let patched: Data
         if let existingBackup {
-            baseData = existingBackup
+            // Prefer patching the current on-disk schema (e.g. after macOS updates), falling back to backup if unreadable.
+            if let current = try? store.readBytes(),
+               let (p, _) = try? CountryCodePatcher.patch(data: current, to: code) {
+                patched = p
+            } else {
+                let (p, _) = try CountryCodePatcher.patch(data: existingBackup, to: code)
+                patched = p
+            }
         } else {
             if store.isLocked() {
                 throw AppError("检测到系统国家码缓存已被其他工具锁定（uchg），且没有本工具原始备份，已跳过修改。")
             }
             let current = try store.readBytes()
             try backups.saveRaw(current, as: Self.backupName)
-            baseData = current
+            let (p, _) = try CountryCodePatcher.patch(data: current, to: code)
+            patched = p
         }
 
-        let (patched, _) = try CountryCodePatcher.patch(data: baseData, to: code)
         try store.writeBytes(patched, lock: true)
         return "country_applied:\(code)"
     }
@@ -603,8 +662,95 @@ final class CountryCacheEngine {
         guard let original = try backups.loadRaw(Self.backupName) else {
             return "country_nothing"
         }
-        try store.writeBytes(original, lock: false)
+        // If macOS removed or replaced the file away, let countryd recreate it natively instead of writing an orphan 0444 file.
+        if store.exists() {
+            try store.writeBytes(original, lock: false)
+        }
         try backups.removeRaw(Self.backupName)
         return "country_restored"
+    }
+}
+
+enum HelperCountryDirective: Equatable {
+    case apply(String)
+    case keep
+    case restore
+}
+
+enum HelperCoordinator {
+    static func sanitizeInline(_ text: String) -> String {
+        text.replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "|", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func runApply(
+        lat: Double,
+        lon: Double,
+        countryDirective: HelperCountryDirective,
+        locationEngine: LocationEngine,
+        countryEngine: CountryCacheEngine
+    ) throws -> String {
+        let locResult = try locationEngine.apply(lat: lat, lon: lon)
+        switch countryDirective {
+        case .apply(let code):
+            do {
+                let ccResult = try countryEngine.apply(countryCode: code)
+                return "\(locResult)|\(ccResult)"
+            } catch {
+                return "\(locResult)|country_error:\(sanitizeInline(error.localizedDescription))"
+            }
+        case .keep:
+            return locResult
+        case .restore:
+            do {
+                let ccResult = try countryEngine.restore()
+                return ccResult == "country_restored" ? "\(locResult)|\(ccResult)" : locResult
+            } catch {
+                return "\(locResult)|country_error:\(sanitizeInline(error.localizedDescription))"
+            }
+        }
+    }
+
+    /// Runs location restore and countryd restore independently so a failure in one never traps the other locked.
+    static func runRestore(
+        locationEngine: LocationEngine,
+        countryEngine: CountryCacheEngine
+    ) throws -> String {
+        var locResult: String?
+        var locError: String?
+        do {
+            locResult = try locationEngine.restore()
+        } catch {
+            locError = sanitizeInline(error.localizedDescription)
+        }
+
+        var ccResult: String?
+        var ccError: String?
+        do {
+            ccResult = try countryEngine.restore()
+        } catch {
+            ccError = sanitizeInline(error.localizedDescription)
+        }
+
+        if let locResult {
+            if let ccError {
+                return "\(locResult)|country_error:\(ccError)"
+            }
+            if ccResult == "country_restored" {
+                return "\(locResult == "nothing" ? "restored" : locResult)|country_restored"
+            }
+            return locResult
+        }
+
+        // Location restore failed
+        let locErrMsg = locError ?? "系统定位恢复失败。"
+        if ccResult == "country_restored" {
+            return "location_error:\(locErrMsg)|country_restored"
+        }
+        if let ccError {
+            throw AppError("定位恢复失败：\(locErrMsg)；国家码恢复失败：\(ccError)")
+        }
+        throw AppError(locErrMsg)
     }
 }

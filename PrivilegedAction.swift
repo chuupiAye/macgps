@@ -43,19 +43,28 @@ enum PrivilegedAction {
     end run
     """#
 
-    static func run(_ action: String, lat: Double, lon: Double, countryCode: String? = nil) throws -> (Int32, String) {
+    enum CountryAction: Equatable {
+        case apply(String)
+        case keep
+        case restore
+    }
+
+    static func run(_ action: String, lat: Double, lon: Double, countryAction: CountryAction = .keep) throws -> (Int32, String) {
         let args: [String]
         if action == "restore" {
             args = ["restore"]
         } else if action == "apply", lat.isFinite, lon.isFinite, (-90...90).contains(lat), (-180...180).contains(lon) {
-            if let raw = countryCode {
+            switch countryAction {
+            case .apply(let raw):
                 let code = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                 guard code.count == 2, code.unicodeScalars.allSatisfy({ $0.value >= 65 && $0.value <= 90 }) else {
                     throw GUIError("目标国家码无效。")
                 }
                 args = ["apply", String(lat), String(lon), "--country", code]
-            } else {
-                args = ["apply", String(lat), String(lon)]
+            case .keep:
+                args = ["apply", String(lat), String(lon), "--country-keep"]
+            case .restore:
+                args = ["apply", String(lat), String(lon), "--country-restore"]
             }
         } else {
             throw GUIError("操作或坐标无效。")
