@@ -540,6 +540,37 @@ test("v1.4.0-beta.5 AI Agent troubleshooting prompt packages sanitized diagnosti
     expect(prompt.contains("scutil --proxy") && prompt.contains("dig +short apple-relay.mask.apple-dns.net") && prompt.contains("ls -lO"), "includes safe read-only verification commands")
     expect(prompt.contains("严禁删除") && prompt.contains("With You"), "includes safety red lines")
     expect(prompt.contains("Fake-IP: detected") && prompt.contains("PCC Relay (apple-relay): FAIL"), "includes live probe snapshot")
+    expect(prompt.contains("openai.com") && prompt.contains("SiriPreferenceExtension") && prompt.contains("发回给 MacGPS 开发者的环境汇总"), "includes ChatGPT extension checks & developer summary request")
+}
+
+test("v1.4.0-beta.6 Siri ChatGPT extension probe, advice, report, and OpenAI/SiriPreferenceExtension proxy rules") {
+    let rules = RegionLocaleHelper.proxyRulesSnippet
+    expect(rules.contains("DOMAIN-SUFFIX,openai.com,PROXY") && rules.contains("DOMAIN-SUFFIX,chatgpt.com,PROXY") && rules.contains("DOMAIN-SUFFIX,oaiusercontent.com,PROXY"), "includes ChatGPT extension OpenAI domains")
+    expect(rules.contains("PROCESS-NAME,Siri,PROXY") && rules.contains("PROCESS-NAME,SiriPreferenceExtension,PROXY"), "includes Siri & SiriPreferenceExtension process rules")
+
+    let gptBlockedSnap = RegionDiagnosticsSnapshot(
+        localeIdentifier: "zh-Hans_US",
+        systemRegionCode: "US",
+        pepGcc: "US",
+        countrydCombined: ["US"],
+        countrydWiFi: ["US"],
+        countrydGeoIP: ["US"],
+        countrydLocked: true,
+        countrydPresent: true,
+        geoServicesCountryCode: "US",
+        tileGroupStatus: .international,
+        mapsTileReachable: true,
+        siriReachable: true,
+        pccRelayReachable: true,
+        chatgptReachable: false,
+        fakeIPDetected: false,
+        proxyMode: .tunActive,
+        osVersionString: "Version 26.2"
+    )
+    let advice = RegionDiagnosticsReader.adviceText(for: gptBlockedSnap)
+    expect(advice.contains("ChatGPT") && advice.contains("api.openai.com") && advice.contains("SiriPreferenceExtension"), "surfaces ChatGPT extension advice")
+    let report = RegionDiagnosticsReader.diagnosticReportText(for: gptBlockedSnap, appVersion: "1.4.0-beta.6", architecture: "Apple Silicon (arm64)")
+    expect(report.contains("ChatGPT (openai): FAIL"), "diagnostic report prints ChatGPT probe status")
 }
 
 print("\(passed) UI logic tests passed.")
