@@ -373,13 +373,48 @@ test("v1.4.0-beta.2 pre-flight guard, proxy mode classifier, locale helper, tile
             tileGroupStatus: .international,
             mapsTileReachable: true,
             siriReachable: true,
+            pccRelayReachable: true,
+            fakeIPDetected: false,
             proxyMode: .directOrRouter,
             osVersionString: "Version 26.2"
         ),
-        appVersion: "1.4.0-beta.2",
+        appVersion: "1.4.0-beta.3",
         architecture: "Apple Silicon (arm64)"
     )
-    expect(report.contains("1.4.0-beta.2") && report.contains("International") && report.contains("zh-Hans_US"), "diagnostic report complete")
+    expect(report.contains("1.4.0-beta.3") && report.contains("International") && report.contains("PCC Relay (apple-relay): OK"), "diagnostic report complete")
+}
+
+test("v1.4.0-beta.3 Fake-IP detection, PCC relay diagnostics, and complete Siri/PCC proxy rules") {
+    expect(ProxyModeClassifier.isFakeIPv4("198.18.0.1"), "198.18.x.x is Fake-IP")
+    expect(ProxyModeClassifier.isFakeIPv4("198.19.255.254"), "198.19.x.x is Fake-IP")
+    expect(!ProxyModeClassifier.isFakeIPv4("198.20.0.1"), "198.20.x.x is not Fake-IP")
+    expect(!ProxyModeClassifier.isFakeIPv4("17.248.171.55"), "Apple IP is not Fake-IP")
+    expect(!ProxyModeClassifier.isFakeIPv4("invalid"), "malformed IP rejected")
+
+    let rules = RegionLocaleHelper.proxyRulesSnippet
+    expect(rules.contains("cp4.cloudflare.com") && rules.contains("mask.icloud.com") && rules.contains("apple-relay.mask.apple-dns.net"), "PCC & OHTTP domains included")
+    expect(rules.contains("PROCESS-NAME,assistantd") && rules.contains("BlackPowderInferenceExtension") && rules.contains("fake-ip-filter"), "Clash process rules & fake-ip-filter included")
+
+    let pccFailSnap = RegionDiagnosticsSnapshot(
+        localeIdentifier: "en_US",
+        systemRegionCode: "US",
+        pepGcc: "US",
+        countrydCombined: ["US"],
+        countrydWiFi: ["US"],
+        countrydGeoIP: ["US"],
+        countrydLocked: true,
+        countrydPresent: true,
+        geoServicesCountryCode: "US",
+        tileGroupStatus: .international,
+        mapsTileReachable: true,
+        siriReachable: true,
+        pccRelayReachable: false,
+        fakeIPDetected: true,
+        proxyMode: .tunActive,
+        osVersionString: "Version 26.2"
+    )
+    let pccAdvice = RegionDiagnosticsReader.adviceText(for: pccFailSnap)
+    expect(pccAdvice.contains("apple-relay") && pccAdvice.contains("Fake-IP") && pccAdvice.contains("UDP"), "PCC failure and Fake-IP warnings surfaced")
 }
 
 print("\(passed) UI logic tests passed.")
