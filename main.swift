@@ -6,8 +6,8 @@ import MapKit
 import QuartzCore
 import SystemConfiguration
 
-private let appVersionString = "1.4.0-beta.4"
-private let appAgent = "MacGPS/1.4.0-beta.4 (macOS desktop map picker)"
+private let appVersionString = "1.4.0-beta.5"
+private let appAgent = "MacGPS/1.4.0-beta.5 (macOS desktop map picker)"
 private let projectGitHubURL = URL(string: "https://github.com/chuupiAye/macgps")!
 private let defaultSpanMeters: CLLocationDistance = 22_000 // District-level (区级) default view
 
@@ -271,6 +271,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     var activeLinkTask: URLSessionDataTask?
     var activeDiagTasks: [URLSessionDataTask] = []
     var lastDiagnosticsSnapshot: RegionDiagnosticsSnapshot?
+    var lastErrorStatus: StatusMessage?
+    var lastPreflightWarnings: [String] = []
+    var lastPreflightProbes: NetworkProbeResults?
     var searchID = 0
     var busy = false
     var selected: LocationPoint = .defaultApplePark
@@ -353,6 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     var statusDetailScroll: NSScrollView!
     var statusDetailLabel: NSTextField!
     var statusDetailHeightConstraint: NSLayoutConstraint!
+    var statusAIPromptButton: GlassPillButton!
 
     var applyButton: GlassPillButton!
     var restoreButton: GlassPillButton!
@@ -527,6 +531,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         view.addItem(withTitle: "缩小", action: #selector(zoomOut), keyEquivalent: "-")
         view.addItem(.separator())
         view.addItem(withTitle: "环境诊断（Beta）…", action: #selector(openDiagnosticsClicked), keyEquivalent: "d")
+        let aiPromptItem = NSMenuItem(title: "复制 AI 排障提示词", action: #selector(copyAIPromptFromMenuClicked), keyEquivalent: "P")
+        aiPromptItem.keyEquivalentModifierMask = [.command, .shift]
+        view.addItem(aiPromptItem)
 
         NSApp.mainMenu = menu
     }
@@ -1089,21 +1096,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         diagnosticsButton.alignment = .center
         diagnosticsButton.toolTip = "一键检测系统地区、Apple 出口、国际地图瓦片、代理 TUN 模式与 countryd 缓存"
 
+        statusAIPromptButton = GlassPillButton(
+            title: "复制 AI 排障提示词（交给电脑 AI 排查）",
+            symbol: "sparkles",
+            style: .secondary,
+            height: 26,
+            fontSize: 11,
+            target: self,
+            action: #selector(copyAIPromptFromErrorClicked)
+        )
+        statusAIPromptButton.toolTip = "复制包含本次报错与本机脱敏环境信息的排障提示词，粘贴给本机 AI Agent 即可继续排查修复"
+        statusAIPromptButton.isHidden = true
+
         selectionSection.addArrangedSubview(headerRow)
         selectionSection.addArrangedSubview(coordWell)
         selectionSection.addArrangedSubview(inputErrorLabel)
         selectionSection.addArrangedSubview(countrySyncWell)
         selectionSection.addArrangedSubview(statusRow)
+        selectionSection.addArrangedSubview(statusAIPromptButton)
         selectionSection.addArrangedSubview(actionsRow)
         selectionSection.addArrangedSubview(restartButton)
         selectionSection.addArrangedSubview(restartNote)
         selectionSection.addArrangedSubview(diagnosticsButton)
         selectionSection.setCustomSpacing(8, after: coordWell)
+        selectionSection.setCustomSpacing(6, after: statusRow)
         selectionSection.setCustomSpacing(8, after: actionsRow)
         selectionSection.setCustomSpacing(5, after: restartButton)
         selectionSection.setCustomSpacing(4, after: restartNote)
 
-        let selectionRows: [NSView] = [headerRow, coordWell!, inputErrorLabel!, countrySyncWell!, statusRow, actionsRow, restartButton!, restartNote, diagnosticsButton!]
+        let selectionRows: [NSView] = [headerRow, coordWell!, inputErrorLabel!, countrySyncWell!, statusRow, statusAIPromptButton!, actionsRow, restartButton!, restartNote, diagnosticsButton!]
         for child in selectionRows {
             child.widthAnchor.constraint(equalTo: selectionSection.widthAnchor, constant: -32).isActive = true
         }
@@ -2070,11 +2091,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
             statusTitleLabel.textColor = .systemGreen
             statusDetailLabel.textColor = .secondaryLabelColor
+            lastErrorStatus = nil
             showDetail = true
         case .error:
             statusDot.layer?.backgroundColor = NSColor.systemRed.cgColor
             statusTitleLabel.textColor = .systemRed
             statusDetailLabel.textColor = .systemRed
+            lastErrorStatus = status
             showDetail = true
         }
 
@@ -2088,6 +2111,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             statusDetailScroll.isHidden = true
             statusDetailHeightConstraint.constant = 0
         }
+
+        let showAIErrorButton = (status.tone == .error)
+        statusAIPromptButton.isHidden = !showAIErrorButton
     }
 
     private func setBusy(_ value: Bool) {
@@ -3494,7 +3520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             action: #selector(refreshDiagnosticsClicked)
         )
         let copyReportBtn = GlassPillButton(
-            title: "复制诊断报告",
+            title: "复制报告",
             symbol: "square.and.arrow.up",
             style: .secondary,
             height: 32,
@@ -3502,6 +3528,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             target: self,
             action: #selector(copyDiagnosticsReportClicked)
         )
+        let copyAIPromptBtn = GlassPillButton(
+            title: "复制 AI 排障提示词",
+            symbol: "sparkles",
+            style: .secondary,
+            height: 32,
+            fontSize: 11.5,
+            target: self,
+            action: #selector(copyAIPromptFromDiagnosticsClicked)
+        )
+        copyAIPromptBtn.toolTip = "生成包含本机诊断信息的完整排障提示词（不含个人坐标），直接粘贴给电脑上的 AI Agent 自动排查并修复"
         let closeBtn = GlassPillButton(
             title: "完成",
             style: .primaryAccent,
@@ -3515,12 +3551,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         footerRow.addArrangedSubview(refreshBtn)
         footerRow.addArrangedSubview(copyReportBtn)
+        footerRow.addArrangedSubview(copyAIPromptBtn)
         footerRow.addArrangedSubview(spacer)
         footerRow.addArrangedSubview(closeBtn)
         NSLayoutConstraint.activate([
-            refreshBtn.widthAnchor.constraint(equalToConstant: 96),
-            copyReportBtn.widthAnchor.constraint(equalToConstant: 122),
-            closeBtn.widthAnchor.constraint(equalToConstant: 86),
+            refreshBtn.widthAnchor.constraint(equalToConstant: 90),
+            copyReportBtn.widthAnchor.constraint(equalToConstant: 92),
+            copyAIPromptBtn.widthAnchor.constraint(equalToConstant: 156),
+            closeBtn.widthAnchor.constraint(equalToConstant: 76),
         ])
 
         stack.addArrangedSubview(titleRow)
@@ -3806,19 +3844,115 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             pepGcc: nil,
             proxyMode: SystemNetworkInspector.detectProxyMode()
         )
-        #if arch(arm64)
-        let arch = "Apple Silicon (arm64)"
-        #else
-        let arch = "Intel (x86_64)"
-        #endif
         let report = RegionDiagnosticsReader.diagnosticReportText(
             for: snap,
             appVersion: appVersionString,
-            architecture: arch
+            architecture: currentArchitectureName()
         )
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report, forType: .string)
         showToast("已复制诊断报告（不含个人坐标与 IP）")
+    }
+
+    private func currentArchitectureName() -> String {
+        #if arch(arm64)
+        return "Apple Silicon (arm64)"
+        #else
+        return "Intel (x86_64)"
+        #endif
+    }
+
+    private func makeAITroubleshootingContext(preflightWarnings: [String] = []) -> AITroubleshootingContext {
+        let lastAction = defaults.dictionary(forKey: "lastOperation")?["action"] as? String
+        return AITroubleshootingContext(
+            appVersion: appVersionString,
+            architecture: currentArchitectureName(),
+            syncCountryEnabled: syncCountryCodeBeta,
+            targetCountryPreference: countryCodePreference,
+            resolvedTargetCountry: effectiveTargetCountryCode,
+            lastOperationAction: lastAction,
+            recentErrorTitle: lastErrorStatus?.title,
+            recentErrorDetail: lastErrorStatus?.detail,
+            preflightWarnings: preflightWarnings
+        )
+    }
+
+    private func copyAITroubleshootingPrompt(
+        existingSnapshot: RegionDiagnosticsSnapshot?,
+        probes: NetworkProbeResults? = nil,
+        preflightWarnings: [String] = [],
+        toastMessage: String = "已复制 AI 排障提示词（不含个人坐标），直接粘贴给电脑上的 AI Agent 即可",
+        onCopied: (() -> Void)? = nil
+    ) {
+        let context = makeAITroubleshootingContext(preflightWarnings: preflightWarnings)
+        if let existingSnapshot {
+            let prompt = RegionDiagnosticsReader.aiAgentTroubleshootingPrompt(for: existingSnapshot, context: context)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(prompt, forType: .string)
+            showToast(toastMessage)
+            onCopied?()
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let snap: RegionDiagnosticsSnapshot
+            if let probes {
+                snap = RegionDiagnosticsReader.readLocalSnapshot(
+                    pepGcc: probes.pepGcc,
+                    mapsTileReachable: probes.mapsTileReachable,
+                    siriReachable: probes.siriReachable,
+                    pccRelayReachable: probes.pccRelayReachable,
+                    fakeIPDetected: probes.fakeIPDetected,
+                    proxyMode: probes.proxyMode
+                )
+            } else {
+                snap = RegionDiagnosticsReader.readLocalSnapshot(
+                    pepGcc: nil,
+                    proxyMode: SystemNetworkInspector.detectProxyMode()
+                )
+            }
+            let prompt = RegionDiagnosticsReader.aiAgentTroubleshootingPrompt(for: snap, context: context)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(prompt, forType: .string)
+                self.showToast(toastMessage)
+                onCopied?()
+            }
+        }
+    }
+
+    @objc private func copyAIPromptFromDiagnosticsClicked() {
+        copyAITroubleshootingPrompt(
+            existingSnapshot: lastDiagnosticsSnapshot,
+            preflightWarnings: lastPreflightWarnings
+        )
+    }
+
+    @objc private func copyAIPromptFromErrorClicked() {
+        copyAITroubleshootingPrompt(
+            existingSnapshot: nil,
+            preflightWarnings: lastPreflightWarnings,
+            toastMessage: "已复制 AI 排障提示词（含本次报错与脱敏环境信息），直接粘贴给电脑上的 AI Agent 即可"
+        )
+    }
+
+    @objc private func copyAIPromptFromMenuClicked() {
+        copyAITroubleshootingPrompt(
+            existingSnapshot: lastDiagnosticsSnapshot,
+            preflightWarnings: lastPreflightWarnings
+        )
+    }
+
+    @objc private func copyPreflightAIPromptClicked(_ sender: NSButton) {
+        copyAITroubleshootingPrompt(
+            existingSnapshot: nil,
+            probes: lastPreflightProbes,
+            preflightWarnings: lastPreflightWarnings,
+            toastMessage: "已复制 AI 排障提示词（含网络预检结果），粘贴给本机 AI Agent 即可自动修代理"
+        ) {
+            sender.title = "✓ 已复制 AI 排障提示词，可直接粘贴给 AI Agent"
+            sender.sizeToFit()
+        }
     }
 
     @objc private func closeDiagnosticsSheet() {
@@ -4265,6 +4399,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         reasons: [String],
         probes: NetworkProbeResults
     ) {
+        lastPreflightWarnings = reasons
+        lastPreflightProbes = probes
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "当前网络环境可能导致苹果地图黑格或 Siri 不可用"
@@ -4272,8 +4408,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         alert.informativeText = """
         \(bulletText)
 
-        建议先在代理软件开启 TUN / 增强模式并接管 *.ls.apple.com。为避免地图加载不出，你可以先仅修改 GPS 定位（不改动现有国家码状态），或先打开环境诊断复制代理规则。
+        建议先在代理软件开启 TUN / 增强模式并接管 *.ls.apple.com。为避免地图加载不出，你可以先仅修改 GPS 定位（不改动现有国家码状态）、打开环境诊断，或复制 AI 排障提示词交给本机 AI Agent 帮你自动修好代理配置。
         """
+        let aiBtn = NSButton(
+            title: "复制 AI 排障提示词（发给本机 AI Agent 自动修代理）",
+            target: self,
+            action: #selector(copyPreflightAIPromptClicked(_:))
+        )
+        if let img = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil) {
+            img.isTemplate = true
+            aiBtn.image = img
+            aiBtn.imagePosition = .imageLeading
+        }
+        aiBtn.bezelStyle = .rounded
+        aiBtn.controlSize = .small
+        aiBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+        aiBtn.sizeToFit()
+        alert.accessoryView = aiBtn
         alert.addButton(withTitle: "仅修改 GPS 定位（安全）")
         alert.addButton(withTitle: "打开环境诊断与规则")
         alert.addButton(withTitle: "仍要同步国家码（\(targetCountry)）")

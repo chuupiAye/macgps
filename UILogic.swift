@@ -1604,6 +1604,40 @@ struct RegionDiagnosticsSnapshot: Equatable {
     }
 }
 
+struct AITroubleshootingContext: Equatable {
+    let appVersion: String
+    let architecture: String
+    let syncCountryEnabled: Bool
+    let targetCountryPreference: String
+    let resolvedTargetCountry: String?
+    let lastOperationAction: String?
+    let recentErrorTitle: String?
+    let recentErrorDetail: String?
+    let preflightWarnings: [String]
+
+    init(
+        appVersion: String,
+        architecture: String,
+        syncCountryEnabled: Bool,
+        targetCountryPreference: String,
+        resolvedTargetCountry: String? = nil,
+        lastOperationAction: String? = nil,
+        recentErrorTitle: String? = nil,
+        recentErrorDetail: String? = nil,
+        preflightWarnings: [String] = []
+    ) {
+        self.appVersion = appVersion
+        self.architecture = architecture
+        self.syncCountryEnabled = syncCountryEnabled
+        self.targetCountryPreference = targetCountryPreference
+        self.resolvedTargetCountry = resolvedTargetCountry
+        self.lastOperationAction = lastOperationAction
+        self.recentErrorTitle = recentErrorTitle
+        self.recentErrorDetail = recentErrorDetail
+        self.preflightWarnings = preflightWarnings
+    }
+}
+
 enum RegionDiagnosticsReader {
     static let newsSupportedRegions: Set<String> = ["US", "GB", "CA", "AU"]
 
@@ -1763,6 +1797,69 @@ enum RegionDiagnosticsReader {
         - Siri (guzzoni): \(siriNet) | PCC Relay (apple-relay): \(pccNet)
         - countryd: present=\(snapshot.countrydPresent), locked=\(snapshot.countrydLocked), combined=\(combined), wifi=\(wifi), geoIP=\(geoIP)
         - GeoServices DirectReadConfigStore: \(snapshot.geoServicesCountryCode ?? "cleared")
+        """
+    }
+
+    /// Generates a structured, privacy-safe troubleshooting prompt designed to be pasted directly
+    /// into a local AI Agent (e.g. Claude Code, Codex, Cursor, Antigravity, OpenClaw) on the user's Mac.
+    static func aiAgentTroubleshootingPrompt(
+        for snapshot: RegionDiagnosticsSnapshot,
+        context: AITroubleshootingContext
+    ) -> String {
+        let report = diagnosticReportText(for: snapshot, appVersion: context.appVersion, architecture: context.architecture)
+        let advice = adviceText(for: snapshot)
+
+        var symptomLines: [String] = []
+        if let errTitle = context.recentErrorTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !errTitle.isEmpty {
+            let detail = context.recentErrorDetail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            symptomLines.append("- **最近一次操作报错**：\(errTitle)" + (detail.isEmpty ? "" : "\n  详情：\(detail)"))
+        }
+        if !context.preflightWarnings.isEmpty {
+            symptomLines.append("- **应用前网络预检警告**：\n" + context.preflightWarnings.map { "  - \($0)" }.joined(separator: "\n"))
+        }
+        symptomLines.append("- **自动诊断出的环境异常 / 建议**：\n" + advice.split(separator: "\n").map { "  \($0)" }.joined(separator: "\n"))
+
+        let syncState = context.syncCountryEnabled ? "已开启" : "已关闭"
+        let targetDesc: String
+        if let resolved = context.resolvedTargetCountry, !resolved.isEmpty {
+            targetDesc = "\(context.targetCountryPreference)（解析目标：\(resolved)）"
+        } else {
+            targetDesc = context.targetCountryPreference
+        }
+        let lastActionDesc = context.lastOperationAction ?? "无记录"
+
+        return """
+        我正在这台 Mac 上使用开源工具 MacGPS（Mac位置修改 \(context.appVersion)）来修改系统定位并同步海外地区（用于解决苹果地图高德标/黑格、Apple News 地区限制、Siri 与 Apple Intelligence 私有云中继不可用等问题）。请你作为运行在我这台 Mac 上的 AI 排障专家，先通过只读命令核查本机实际环境，再帮我定位根因并给出修复方案（经我确认后也可直接协助修复）。
+
+        ## 1. 当前遇到的问题与报错
+        \(symptomLines.joined(separator: "\n"))
+        - （如还有其他现象，我会在下面补充，例如：地图黑格 / 仍显示高德标 / Apple News 提示地区不可用 / Siri 或照片 AI 扩图连接超时 / 恢复失败等）
+
+        ## 2. 当前环境快照（已脱敏，不含精确经纬度、IP 或密码）
+        \(report)
+        - MacGPS 配置：海外地区同步=\(syncState) | 目标国家偏好=\(targetDesc) | 上次操作=\(lastActionDesc)
+
+        ## 3. MacGPS 涉及的系统路径参考（请勿猜测）
+        - 系统定位偏好：`/var/db/locationd/Library/Preferences/ByHost/com.apple.locationd.*.plist` 与 `/var/db/locationd/Library/Preferences/com.apple.locationd.plist`（6 个 `LocationSimulation*` 键）
+        - 系统国家码缓存：`/private/var/db/com.apple.countryd/countryCodeCache.plist`（开启海外同步后会用 `chflags uchg` 锁定，防止周边 Wi-Fi 广播的 CN 覆盖）
+        - **MacGPS 原始备份目录**：`/var/db/mac-location-preferences-probe/`（包含 `original.json`、`countryCodeCache.orig.plist` 等恢复凭证）
+        - 用户级地图缓存：`~/Library/Caches/GeoServices/`（如 `DirectReadConfigStore.plist`、`ActiveTileGroup.pbd`）与用户级 `NSGlobalDomain AppleLocale`
+
+        ## 4. 请按以下安全步骤帮我排查与修复
+        1. **先执行只读检查**（不要一上来就改配置），核实以下真实状态：
+           - `curl -sS --max-time 6 https://gspe1-ssl.ls.apple.com/pep/gcc`（确认 Apple 出口国家）
+           - `ls -lO /private/var/db/com.apple.countryd/countryCodeCache.plist`（核查 `uchg` 锁与权限）
+           - `scutil --proxy && scutil <<< "show State:/Network/Global/IPv4"`（确认系统代理与 TUN 主接口）
+           - `dig +short apple-relay.mask.apple-dns.net`（检查是否命中 Fake-IP `198.18.x.x`）
+           - 检查本机正在运行的代理客户端（Clash Verge / Mihomo / Surge / Shadowrocket / Stash / Quantumult / Loon / V2Ray 等）的实际生效配置与规则：确认是否开启 TUN / 增强模式与节点 UDP 转发，是否代理了 `*.ls.apple.com`、`guzzoni.apple.com`、`siri.apple.com`、`apple-relay.mask.apple-dns.net`、`cp4.cloudflare.com`、`mask.icloud.com` 及 `assistantd`/`BlackPowderInferenceExtension` 进程，且没有对 Apple 域名开启 MITM 解密。
+        2. **安全红线**：
+           - 严禁删除或手动破坏 `/var/db/mac-location-preferences-probe/` 下的 MacGPS 原始备份。
+           - 修改任何代理配置或系统文件前必须先备份，且任何涉及 `sudo` 或写入改动的操作都必须先向我解释原因并征得同意。
+           - 不要用另一台 iPhone 的「查找 (Find My)」显示 `With You` 判断定位是否生效（那是蓝牙近场感应），以本机苹果「地图」蓝点为准。
+        3. **请输出**：
+           - 用通俗中文指出最可能的 1～2 个根因；
+           - 给出精确到本机实际代理软件与系统状态的分步修复方案（或请我确认后直接帮我修改配置）；
+           - 给出修复后的验证步骤。
         """
     }
 
