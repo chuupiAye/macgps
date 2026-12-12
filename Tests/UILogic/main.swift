@@ -417,4 +417,89 @@ test("v1.4.0-beta.3 Fake-IP detection, PCC relay diagnostics, and complete Siri/
     expect(pccAdvice.contains("apple-relay") && pccAdvice.contains("Fake-IP") && pccAdvice.contains("UDP"), "PCC failure and Fake-IP warnings surfaced")
 }
 
+test("v1.4.0-beta.4 polygon mainland China boundary excludes HK/Macau/TW/KR/JP/neighbors and keeps Shenzhen/Zhuhai in mainland") {
+    let mainlandPoints: [(String, Double, Double)] = [
+        ("Shenzhen Futian", 22.543, 114.058),
+        ("Shenzhen Nanshan", 22.533, 113.930),
+        ("Shenzhen Luohu", 22.548, 114.131),
+        ("Shenzhen Baoan", 22.555, 113.883),
+        ("Zhuhai Gongbei", 22.220, 113.550),
+        ("Haikou Hainan", 20.044, 110.199),
+        ("Beijing", 39.9087, 116.3975),
+        ("Shanghai", 31.2304, 121.4737),
+        ("Shenyang", 41.8057, 123.4315),
+    ]
+    for (label, lat, lon) in mainlandPoints {
+        expect(ChinaCoordinateTransform.isInMainlandChina(lat: lat, lon: lon), "\(label) must be in mainland China")
+        let shifted = ChinaCoordinateTransform.wgs84ToGcj02(lat: lat, lon: lon)
+        expect(abs(shifted.lat - lat) > 0.0002 || abs(shifted.lon - lon) > 0.0002, "\(label) must apply GCJ-02 shift")
+    }
+
+    let nonMainlandPoints: [(String, Double, Double)] = [
+        ("HK Tsim Sha Tsui", 22.297, 114.172),
+        ("HK Central", 22.281, 114.158),
+        ("Macau Peninsula", 22.1987, 113.5439),
+        ("Taipei", 25.0330, 121.5654),
+        ("Seoul", 37.5665, 126.9780),
+        ("Busan", 35.1796, 129.0756),
+        ("Fukuoka", 33.5902, 130.4017),
+        ("Okinawa Naha", 26.2124, 127.6809),
+        ("Tokyo", 35.6812, 139.7671),
+        ("Pyongyang", 39.0392, 125.7625),
+        ("Ulaanbaatar", 47.9184, 106.9177),
+        ("Hanoi", 21.0285, 105.8542),
+    ]
+    for (label, lat, lon) in nonMainlandPoints {
+        expect(!ChinaCoordinateTransform.isInMainlandChina(lat: lat, lon: lon), "\(label) must NOT be in mainland China")
+        let unchanged = ChinaCoordinateTransform.wgs84ToGcj02(lat: lat, lon: lon)
+        expect(unchanged.lat == lat && unchanged.lon == lon, "\(label) must NOT be GCJ-02 shifted")
+    }
+}
+
+test("v1.4.0-beta.4 AUTO country fallback separates KR/JP/CN/HK/CA/US/GB/DE and returns nil/unknown for unmatched regions") {
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 37.5665, lon: 126.9780) == "KR", "Seoul -> KR (not JP)")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 35.1796, lon: 129.0756) == "KR", "Busan -> KR")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 35.6812, lon: 139.7671) == "JP", "Tokyo -> JP")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 34.6937, lon: 135.5023) == "JP", "Osaka -> JP")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 41.8057, lon: 123.4315) == "CN", "Shenyang -> CN (not JP)")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 22.543, lon: 114.058) == "CN", "Shenzhen Futian -> CN (not HK)")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 22.297, lon: 114.172) == "HK", "HK Tsim Sha Tsui -> HK")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 43.6532, lon: -79.3832) == "CA", "Toronto -> CA (not US)")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 45.5017, lon: -73.5673) == "CA", "Montreal -> CA (not US)")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 49.2827, lon: -123.1207) == "CA", "Vancouver -> CA (not US)")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 37.335556, lon: -122.009167) == "US", "Apple Park -> US")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 40.7128, lon: -74.0060) == "US", "New York -> US")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 51.5074, lon: -0.1278) == "GB", "London -> GB")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 53.3498, lon: -6.2603) == nil, "Dublin -> nil (not GB)")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 52.5200, lon: 13.4050) == "DE", "Berlin -> DE")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 47.3769, lon: 8.5417) == nil, "Zurich -> nil (not DE)")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 50.0755, lon: 14.4378) == nil, "Prague -> nil (not DE)")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: 0.0, lon: -30.0) == nil, "Atlantic Ocean -> nil (not US)")
+    expect(CoordinateCountryResolver.fallbackCountryCode(lat: -23.5505, lon: -46.6333) == nil, "Sao Paulo -> nil (not US)")
+
+    expect(CoordinateCountryResolver.evaluateSyncTarget(preference: "AUTO", geocodedISO: nil, lat: 22.543, lon: 114.058) == .skipMainlandChina, "Shenzhen skips country lock")
+    expect(CoordinateCountryResolver.evaluateSyncTarget(preference: "AUTO", geocodedISO: nil, lat: 22.297, lon: 114.172) == .sync("HK"), "HK syncs HK")
+    expect(CoordinateCountryResolver.evaluateSyncTarget(preference: "AUTO", geocodedISO: nil, lat: 0.0, lon: -30.0) == .unknown, "Ocean returns unknown")
+    expect(CoordinateCountryResolver.evaluateSyncTarget(preference: "AUTO", geocodedISO: "BR", lat: -23.5505, lon: -46.6333) == .sync("BR"), "Geocoded ISO resolves Brazil")
+}
+
+test("v1.4.0-beta.4 helper partial-restore parsing, osascript error cleanup, and tightened proxy rules") {
+    let partial = HelperResponseParser.parse("location_error:存在未管理的定位配置|country_restored")
+    expect(partial == ParsedHelperOutcome(baseAction: "location_error", locationError: "存在未管理的定位配置", country: .restored), "parses location_error with country_restored")
+
+    let nothingErr = HelperResponseParser.parse("nothing|country_error:解锁失败")
+    expect(nothingErr == ParsedHelperOutcome(baseAction: "nothing", country: .error("解锁失败")), "parses nothing with country_error")
+
+    let restoredErr = HelperResponseParser.parse("restored|country_error:权限不足")
+    expect(restoredErr == ParsedHelperOutcome(baseAction: "restored", country: .error("权限不足")), "parses restored with country_error")
+
+    let cleaned = LocationUILogic.cleanPrivilegedError("0:142: execution error: 定位组件完整性校验失败 (1)")
+    expect(cleaned == "定位组件完整性校验失败", "strips osascript execution error prefix and exit code")
+
+    let rules = RegionLocaleHelper.proxyRulesSnippet
+    expect(!rules.contains("DOMAIN-KEYWORD,siri"), "removed overly broad DOMAIN-KEYWORD,siri")
+    expect(rules.contains("DOMAIN-SUFFIX,siri.apple.com") && rules.contains("DOMAIN-SUFFIX,ls.apple.com"), "keeps targeted siri & ls.apple.com rules")
+    expect(rules.contains("云上贵州"), "documents iCloud proxy caveat")
+}
+
 print("\(passed) UI logic tests passed.")
