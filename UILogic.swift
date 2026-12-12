@@ -1452,6 +1452,7 @@ struct NetworkProbeResults: Equatable {
     let mapsTileReachable: Bool?
     let siriReachable: Bool?
     let pccRelayReachable: Bool?
+    let chatgptReachable: Bool?
     let fakeIPDetected: Bool
     let proxyMode: ProxyModeKind
 
@@ -1460,6 +1461,7 @@ struct NetworkProbeResults: Equatable {
         mapsTileReachable: Bool?,
         siriReachable: Bool?,
         pccRelayReachable: Bool? = nil,
+        chatgptReachable: Bool? = nil,
         fakeIPDetected: Bool = false,
         proxyMode: ProxyModeKind
     ) {
@@ -1467,6 +1469,7 @@ struct NetworkProbeResults: Equatable {
         self.mapsTileReachable = mapsTileReachable
         self.siriReachable = siriReachable
         self.pccRelayReachable = pccRelayReachable
+        self.chatgptReachable = chatgptReachable
         self.fakeIPDetected = fakeIPDetected
         self.proxyMode = proxyMode
     }
@@ -1530,12 +1533,19 @@ enum RegionLocaleHelper {
     DOMAIN-SUFFIX,mask.apple-dns.net,PROXY
     DOMAIN-SUFFIX,mask-t.apple-dns.net,PROXY
 
+    # --- Siri ChatGPT 扩展（OpenAI）---
+    DOMAIN-SUFFIX,openai.com,PROXY
+    DOMAIN-SUFFIX,chatgpt.com,PROXY
+    DOMAIN-SUFFIX,oaiusercontent.com,PROXY
+
     # --- iCloud 网关（注：云上贵州国区 Apple ID 如需保持 iCloud 同步直连，可注释以下两行）---
     DOMAIN-SUFFIX,gateway.icloud.com,PROXY
     DOMAIN-SUFFIX,apple-cloudkit.com,PROXY
 
-    # --- Clash Verge / Mihomo 建议追加以下系统进程规则（防止进程直连 17.0.0.0/8）---
+    # --- Clash Verge / Mihomo / Surge 建议追加以下系统进程规则（防止进程直连 17.0.0.0/8）---
     # PROCESS-NAME,assistantd,PROXY
+    # PROCESS-NAME,Siri,PROXY
+    # PROCESS-NAME,SiriPreferenceExtension,PROXY
     # PROCESS-NAME,BlackPowderInferenceExtension,PROXY
     # PROCESS-NAME,generativeexperiencesd,PROXY
     # PROCESS-NAME,modelmanagerd,PROXY
@@ -1563,6 +1573,7 @@ struct RegionDiagnosticsSnapshot: Equatable {
     let mapsTileReachable: Bool?
     let siriReachable: Bool?
     let pccRelayReachable: Bool?
+    let chatgptReachable: Bool?
     let fakeIPDetected: Bool
     let proxyMode: ProxyModeKind
     let osVersionString: String
@@ -1581,6 +1592,7 @@ struct RegionDiagnosticsSnapshot: Equatable {
         mapsTileReachable: Bool? = nil,
         siriReachable: Bool? = nil,
         pccRelayReachable: Bool? = nil,
+        chatgptReachable: Bool? = nil,
         fakeIPDetected: Bool = false,
         proxyMode: ProxyModeKind = .directOrRouter,
         osVersionString: String = ""
@@ -1598,6 +1610,7 @@ struct RegionDiagnosticsSnapshot: Equatable {
         self.mapsTileReachable = mapsTileReachable
         self.siriReachable = siriReachable
         self.pccRelayReachable = pccRelayReachable
+        self.chatgptReachable = chatgptReachable
         self.fakeIPDetected = fakeIPDetected
         self.proxyMode = proxyMode
         self.osVersionString = osVersionString
@@ -1760,6 +1773,9 @@ enum RegionDiagnosticsReader {
         if snapshot.pccRelayReachable == false {
             issues.append("• Apple Intelligence 私有云中继（apple-relay）不可达：照片 AI 扩图与云端 Siri 依赖 PCC/OHTTP 中继，请点下方「复制代理规则」补全中继域名与进程规则。")
         }
+        if snapshot.chatgptReachable == false {
+            issues.append("• Siri ChatGPT 扩展（api.openai.com）不可达或受地区限制：请确认 openai.com / chatgpt.com 与 SiriPreferenceExtension 走支持的海外节点（避开香港/大陆），并在系统设置中重新开关「使用 ChatGPT」。")
+        }
         if snapshot.fakeIPDetected {
             issues.append("• 检测到代理 Fake-IP（198.18.x.x）：若地图/News 正常但 Siri 或照片 AI 扩图超时，请确认节点已开 UDP 转发，并按「复制代理规则」里的进程规则与 fake-ip-filter 配置。")
         }
@@ -1783,6 +1799,7 @@ enum RegionDiagnosticsReader {
         let mapNet = snapshot.mapsTileReachable.map { $0 ? "OK" : "FAIL" } ?? "pending"
         let siriNet = snapshot.siriReachable.map { $0 ? "OK" : "FAIL" } ?? "pending"
         let pccNet = snapshot.pccRelayReachable.map { $0 ? "OK" : "FAIL" } ?? "pending"
+        let chatgptNet = snapshot.chatgptReachable.map { $0 ? "OK" : "FAIL" } ?? "pending"
         let combined = snapshot.countrydCombined.isEmpty ? "none" : snapshot.countrydCombined.joined(separator: ",")
         let wifi = snapshot.countrydWiFi.isEmpty ? "none" : snapshot.countrydWiFi.joined(separator: ",")
         let geoIP = snapshot.countrydGeoIP.isEmpty ? "none" : snapshot.countrydGeoIP.joined(separator: ",")
@@ -1794,7 +1811,7 @@ enum RegionDiagnosticsReader {
         - Proxy Mode: \(snapshot.proxyMode.label) | Fake-IP: \(snapshot.fakeIPDetected ? "detected (198.18.x.x)" : "no")
         - Apple pep/gcc: \(snapshot.pepGcc ?? "unavailable")
         - Intl Maps (gspe19-ssl): \(mapNet) | ActiveTileGroup: \(tileDesc)
-        - Siri (guzzoni): \(siriNet) | PCC Relay (apple-relay): \(pccNet)
+        - Siri (guzzoni): \(siriNet) | PCC Relay (apple-relay): \(pccNet) | ChatGPT (openai): \(chatgptNet)
         - countryd: present=\(snapshot.countrydPresent), locked=\(snapshot.countrydLocked), combined=\(combined), wifi=\(wifi), geoIP=\(geoIP)
         - GeoServices DirectReadConfigStore: \(snapshot.geoServicesCountryCode ?? "cleared")
         """
@@ -1851,7 +1868,7 @@ enum RegionDiagnosticsReader {
            - `ls -lO /private/var/db/com.apple.countryd/countryCodeCache.plist`（核查 `uchg` 锁与权限）
            - `scutil --proxy && scutil <<< "show State:/Network/Global/IPv4"`（确认系统代理与 TUN 主接口）
            - `dig +short apple-relay.mask.apple-dns.net`（检查是否命中 Fake-IP `198.18.x.x`）
-           - 检查本机正在运行的代理客户端（Clash Verge / Mihomo / Surge / Shadowrocket / Stash / Quantumult / Loon / V2Ray 等）的实际生效配置与规则：确认是否开启 TUN / 增强模式与节点 UDP 转发，是否代理了 `*.ls.apple.com`、`guzzoni.apple.com`、`siri.apple.com`、`apple-relay.mask.apple-dns.net`、`cp4.cloudflare.com`、`mask.icloud.com` 及 `assistantd`/`BlackPowderInferenceExtension` 进程，且没有对 Apple 域名开启 MITM 解密。
+           - 检查本机正在运行的代理客户端（Clash Verge / Mihomo / Surge / Shadowrocket / Stash / Quantumult / Loon / V2Ray 等）的实际生效配置与规则：确认是否开启 TUN / 增强模式与节点 UDP 转发，是否将 `*.ls.apple.com`、`guzzoni.apple.com`、`smoot.apple.com`、`siri.apple.com`、`apple-relay.*`、`cp4.cloudflare.com`、`mask.icloud.com`、`openai.com`、`chatgpt.com`、`oaiusercontent.com` 及 `assistantd`/`Siri`/`SiriPreferenceExtension`/`BlackPowderInferenceExtension`/`generativeexperiencesd` 进程排在所有 Apple 直连与 `GEOIP,CN` 规则之前，且没有对 Apple 域名开启 MITM 解密。
         2. **安全红线**：
            - 严禁删除或手动破坏 `/var/db/mac-location-preferences-probe/` 下的 MacGPS 原始备份。
            - 修改任何代理配置或系统文件前必须先备份，且任何涉及 `sudo` 或写入改动的操作都必须先向我解释原因并征得同意。
@@ -1859,7 +1876,7 @@ enum RegionDiagnosticsReader {
         3. **请输出**：
            - 用通俗中文指出最可能的 1～2 个根因；
            - 给出精确到本机实际代理软件与系统状态的分步修复方案（或请我确认后直接帮我修改配置）；
-           - 给出修复后的验证步骤。
+           - 给出修复后的验证步骤，并附一段**已脱敏的「发回给 MacGPS 开发者的环境汇总」**（包含代理软件与模式、上述只读核查结果与规则摘要，绝不包含订阅链接、密码、精确经纬度或真实 IP），方便我直接转发给作者。
         """
     }
 
@@ -1868,6 +1885,7 @@ enum RegionDiagnosticsReader {
         mapsTileReachable: Bool? = nil,
         siriReachable: Bool? = nil,
         pccRelayReachable: Bool? = nil,
+        chatgptReachable: Bool? = nil,
         fakeIPDetected: Bool = false,
         proxyMode: ProxyModeKind = .directOrRouter
     ) -> RegionDiagnosticsSnapshot {
@@ -1910,6 +1928,7 @@ enum RegionDiagnosticsReader {
             mapsTileReachable: mapsTileReachable,
             siriReachable: siriReachable,
             pccRelayReachable: pccRelayReachable,
+            chatgptReachable: chatgptReachable,
             fakeIPDetected: fakeIPDetected,
             proxyMode: proxyMode,
             osVersionString: ProcessInfo.processInfo.operatingSystemVersionString

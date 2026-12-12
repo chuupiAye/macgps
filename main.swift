@@ -6,8 +6,8 @@ import MapKit
 import QuartzCore
 import SystemConfiguration
 
-private let appVersionString = "1.4.0-beta.5"
-private let appAgent = "MacGPS/1.4.0-beta.5 (macOS desktop map picker)"
+private let appVersionString = "1.4.0-beta.6"
+private let appAgent = "MacGPS/1.4.0-beta.6 (macOS desktop map picker)"
 private let projectGitHubURL = URL(string: "https://github.com/chuupiAye/macgps")!
 private let defaultSpanMeters: CLLocationDistance = 22_000 // District-level (区级) default view
 
@@ -3203,6 +3203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         var siriOK = false
         var pccCloudflareOK = false
         var pccFastlyOK = false
+        var chatgptOK = false
         var fakeIP = false
         var finished = false
         var tasksUnderLock: [URLSessionDataTask] = []
@@ -3278,7 +3279,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             group.leave()
         }
 
-        let allTasks = [pepTask, mapsTask, siriTask, pccCFTask, pccFastlyTask]
+        // 5. Siri ChatGPT extension (OpenAI) reachability & region availability (401 = reachable in supported region; 403 = region blocked)
+        group.enter()
+        let chatgptTask = searchSession.dataTask(with: makeReq("https://api.openai.com/v1/models", method: "HEAD")) { _, response, error in
+            lock.lock()
+            if error == nil, let http = response as? HTTPURLResponse {
+                chatgptOK = (http.statusCode != 403)
+            }
+            lock.unlock()
+            group.leave()
+        }
+
+        let allTasks = [pepTask, mapsTask, siriTask, pccCFTask, pccFastlyTask, chatgptTask]
         lock.lock()
         tasksUnderLock = allTasks
         lock.unlock()
@@ -3298,6 +3310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 mapsTileReachable: mapsOK,
                 siriReachable: siriOK,
                 pccRelayReachable: pccCloudflareOK || pccFastlyOK,
+                chatgptReachable: chatgptOK,
                 fakeIPDetected: fakeIP,
                 proxyMode: proxyMode
             )
@@ -3324,7 +3337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         guard !busy else { return }
         if activeDiagnosticsSheet != nil { return }
 
-        let sheetWidth: CGFloat = 478
+        let sheetWidth: CGFloat = 508
         let sheet = ClosableSheetWindow(
             contentRect: NSRect(x: 0, y: 0, width: sheetWidth, height: 520),
             styleMask: [.titled],
@@ -3649,6 +3662,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                     mapsTileReachable: probes.mapsTileReachable,
                     siriReachable: probes.siriReachable,
                     pccRelayReachable: probes.pccRelayReachable,
+                    chatgptReachable: probes.chatgptReachable,
                     fakeIPDetected: probes.fakeIPDetected,
                     proxyMode: probes.proxyMode
                 )
@@ -3735,23 +3749,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             diagGeoBadge?.textColor = .secondaryLabelColor
         }
 
-        // 4. Proxy mode, Siri AI & PCC Relay
+        // 4. Proxy mode, Siri AI, PCC Relay & ChatGPT Extension
         let siriDesc: String
         let pccDesc: String
+        let gptDesc: String
         if probesLoading {
-            siriDesc = "正在测 Siri 与 PCC 中继…"
+            siriDesc = "正在测 Siri、PCC 与 ChatGPT…"
             pccDesc = ""
+            gptDesc = ""
         } else {
             siriDesc = snap.siriReachable == true ? "Siri 连通" : "Siri 不可达"
-            pccDesc = snap.pccRelayReachable == true ? " · PCC 中继连通" : " · PCC 中继不可达"
+            pccDesc = snap.pccRelayReachable == true ? " · PCC 连通" : " · PCC 不可达"
+            gptDesc = snap.chatgptReachable == true ? " · ChatGPT 连通" : " · ChatGPT 不通"
         }
-        let fakeIPDesc = (!probesLoading && snap.fakeIPDetected) ? " · 检测到 Fake-IP" : ""
-        diagProxyValue?.stringValue = "\(snap.proxyMode.label) · \(siriDesc)\(pccDesc)\(fakeIPDesc)"
+        let fakeIPDesc = (!probesLoading && snap.fakeIPDetected) ? " · Fake-IP" : ""
+        diagProxyValue?.stringValue = "\(snap.proxyMode.label) · \(siriDesc)\(pccDesc)\(gptDesc)\(fakeIPDesc)"
         if snap.proxyMode == .systemProxyOnly {
             diagProxyBadge?.stringValue = "⚠ 未开 TUN"
             diagProxyBadge?.textColor = .systemOrange
         } else if snap.siriReachable == false || snap.pccRelayReachable == false {
             diagProxyBadge?.stringValue = "⚠ Siri/PCC 不通"
+            diagProxyBadge?.textColor = .systemOrange
+        } else if snap.chatgptReachable == false {
+            diagProxyBadge?.stringValue = "⚠ ChatGPT 不通"
             diagProxyBadge?.textColor = .systemOrange
         } else if probesLoading {
             diagProxyBadge?.stringValue = "检测中…"
@@ -3901,6 +3921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                     mapsTileReachable: probes.mapsTileReachable,
                     siriReachable: probes.siriReachable,
                     pccRelayReachable: probes.pccRelayReachable,
+                    chatgptReachable: probes.chatgptReachable,
                     fakeIPDetected: probes.fakeIPDetected,
                     proxyMode: probes.proxyMode
                 )
