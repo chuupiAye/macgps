@@ -1412,12 +1412,14 @@ enum ActiveTileGroupStatus: Equatable {
 enum ProxyModeKind: Equatable {
     case systemProxyOnly
     case tunActive
+    case tunAndSystemProxy
     case directOrRouter
 
     var label: String {
         switch self {
         case .systemProxyOnly: return "仅系统 HTTP/SOCKS 代理（未开 TUN）"
         case .tunActive: return "已开启 TUN / VPN 虚拟网卡"
+        case .tunAndSystemProxy: return "已开 TUN + 系统代理（Surge 建议关系统代理）"
         case .directOrRouter: return "直连或旁路由透明网关"
         }
     }
@@ -1431,8 +1433,11 @@ enum ProxyModeClassifier {
         pacEnabled: Bool,
         activeIPv4UtunCount: Int
     ) -> ProxyModeKind {
-        if activeIPv4UtunCount > 0 { return .tunActive }
-        if httpEnabled || httpsEnabled || socksEnabled || pacEnabled { return .systemProxyOnly }
+        let hasSystemProxy = httpEnabled || httpsEnabled || socksEnabled || pacEnabled
+        if activeIPv4UtunCount > 0 {
+            return hasSystemProxy ? .tunAndSystemProxy : .tunActive
+        }
+        if hasSystemProxy { return .systemProxyOnly }
         return .directOrRouter
     }
 
@@ -1577,6 +1582,9 @@ struct RegionDiagnosticsSnapshot: Equatable {
     let fakeIPDetected: Bool
     let proxyMode: ProxyModeKind
     let osVersionString: String
+    let amfiBypassDetected: Bool
+    let hasRegionSpoofKext: Bool
+    let primaryLanguage: String
 
     init(
         localeIdentifier: String,
@@ -1595,7 +1603,10 @@ struct RegionDiagnosticsSnapshot: Equatable {
         chatgptReachable: Bool? = nil,
         fakeIPDetected: Bool = false,
         proxyMode: ProxyModeKind = .directOrRouter,
-        osVersionString: String = ""
+        osVersionString: String = "",
+        amfiBypassDetected: Bool = false,
+        hasRegionSpoofKext: Bool = false,
+        primaryLanguage: String = ""
     ) {
         self.localeIdentifier = localeIdentifier
         self.systemRegionCode = systemRegionCode
@@ -1614,6 +1625,9 @@ struct RegionDiagnosticsSnapshot: Equatable {
         self.fakeIPDetected = fakeIPDetected
         self.proxyMode = proxyMode
         self.osVersionString = osVersionString
+        self.amfiBypassDetected = amfiBypassDetected
+        self.hasRegionSpoofKext = hasRegionSpoofKext
+        self.primaryLanguage = primaryLanguage
     }
 }
 
@@ -1748,8 +1762,16 @@ enum RegionDiagnosticsReader {
 
     static func adviceText(for snapshot: RegionDiagnosticsSnapshot) -> String {
         var issues: [String] = []
+        if snapshot.amfiBypassDetected {
+            issues.append("• 检测到 nvram boot-args 包含 amfi_get_out_of_my_way=1：会直接破坏 Apple Intelligence 私有云证明（PCC），导致端侧 AI 可用但云端 Siri 联网报错，请移除该启动参数并重启。")
+        }
+        if snapshot.hasRegionSpoofKext && !snapshot.primaryLanguage.isEmpty && !snapshot.primaryLanguage.lowercased().hasPrefix("en") {
+            issues.append("• 检测到已安装 RegionSpoof.kext（国行解锁），但全局系统语言为 \(snapshot.primaryLanguage)：新 Siri 白名单仅认英文（en-*），全局设中文会掉新 Siri；如需中文请保持全局 English 并用 enableMacosAI 的 perapp-zh 逐 App 汉化。")
+        }
         if snapshot.proxyMode == .systemProxyOnly {
             issues.append("• 检测到仅开了系统 HTTP/SOCKS 代理（未开 TUN）：News 能开，但苹果地图后台（geod）和 Siri AI 必须开启代理软件的 TUN / 增强模式，并确保不直连 *.ls.apple.com、不开启 MITM。")
+        } else if snapshot.proxyMode == .tunAndSystemProxy && (snapshot.siriReachable == false || snapshot.pccRelayReachable == false || snapshot.chatgptReachable == false) {
+            issues.append("• 检测到同时开启了 TUN 与系统 HTTP 代理：如果你用的是 Surge，社区实测建议只保留「增强模式」并关闭「设为系统代理」，否则 PCC 私有云中继可能异常。")
         }
         if snapshot.countrydPresent && snapshot.countrydCombined.contains("CN") {
             let wifiHint = snapshot.countrydWiFi.contains("CN") ? "（周围 Wi-Fi 广播的 CN 信号覆盖了 GeoIP）" : ""
@@ -1768,10 +1790,10 @@ enum RegionDiagnosticsReader {
             issues.append("• 国际版瓦片配置（ActiveTileGroup.pbd）尚未下载：若打开地图一片黑格，多半是代理未开 TUN 模式导致 geod 连不上国际服。")
         }
         if snapshot.siriReachable == false {
-            issues.append("• Siri 后端（guzzoni.apple.com）不可达：请开启 TUN 模式、启用节点 UDP 转发，且不要对 Apple 域名做 MITM 解密。")
+            issues.append("• Siri 后端（guzzoni.apple.com）不可达：请开启 TUN 模式、启用节点 UDP 转发，且确认已关闭旧版 wloc 残留的 Apple 域名 MITM 解密；报错时切勿频繁连点（会触发 Apple 32001 限流）。")
         }
         if snapshot.pccRelayReachable == false {
-            issues.append("• Apple Intelligence 私有云中继（apple-relay）不可达：照片 AI 扩图与云端 Siri 依赖 PCC/OHTTP 中继，请点下方「复制代理规则」补全中继域名与进程规则。")
+            issues.append("• Apple Intelligence 私有云中继（apple-relay）不可达：照片 AI 扩图与云端 Siri 依赖 PCC/OHTTP 中继，可先点下方「刷新 PCC 服务」并补全代理规则；切勿删除本地证明库。")
         }
         if snapshot.chatgptReachable == false {
             issues.append("• Siri ChatGPT 扩展（api.openai.com）不可达或受地区限制：请确认 openai.com / chatgpt.com 与 SiriPreferenceExtension 走支持的海外节点（避开香港/大陆），并在系统设置中重新开关「使用 ChatGPT」。")
@@ -1803,11 +1825,17 @@ enum RegionDiagnosticsReader {
         let combined = snapshot.countrydCombined.isEmpty ? "none" : snapshot.countrydCombined.joined(separator: ",")
         let wifi = snapshot.countrydWiFi.isEmpty ? "none" : snapshot.countrydWiFi.joined(separator: ",")
         let geoIP = snapshot.countrydGeoIP.isEmpty ? "none" : snapshot.countrydGeoIP.joined(separator: ",")
+        let langDisplay = snapshot.primaryLanguage.isEmpty ? "unknown" : snapshot.primaryLanguage
+        let extraLines = [
+            snapshot.hasRegionSpoofKext ? "- RegionSpoof.kext (enableMacosAI): present | PrimaryLanguage: \(langDisplay)" : "- PrimaryLanguage: \(langDisplay)",
+            snapshot.amfiBypassDetected ? "- WARNING: nvram boot-args contains amfi_get_out_of_my_way=1 (breaks PCC!)" : nil,
+        ].compactMap { $0 }.joined(separator: "\n")
         return """
         MacGPS 诊断报告（不含个人坐标与 IP）
         - App: \(appVersion) (\(architecture))
         - macOS: \(snapshot.osVersionString)
         - AppleLocale: \(snapshot.localeIdentifier) (region=\(snapshot.systemRegionCode))
+        \(extraLines)
         - Proxy Mode: \(snapshot.proxyMode.label) | Fake-IP: \(snapshot.fakeIPDetected ? "detected (198.18.x.x)" : "no")
         - Apple pep/gcc: \(snapshot.pepGcc ?? "unavailable")
         - Intl Maps (gspe19-ssl): \(mapNet) | ActiveTileGroup: \(tileDesc)
@@ -1868,7 +1896,12 @@ enum RegionDiagnosticsReader {
            - `ls -lO /private/var/db/com.apple.countryd/countryCodeCache.plist`（核查 `uchg` 锁与权限）
            - `scutil --proxy && scutil <<< "show State:/Network/Global/IPv4"`（确认系统代理与 TUN 主接口）
            - `dig +short apple-relay.mask.apple-dns.net`（检查是否命中 Fake-IP `198.18.x.x`）
-           - 检查本机正在运行的代理客户端（Clash Verge / Mihomo / Surge / Shadowrocket / Stash / Quantumult / Loon / V2Ray 等）的实际生效配置与规则：确认是否开启 TUN / 增强模式与节点 UDP 转发，是否将 `*.ls.apple.com`、`guzzoni.apple.com`、`smoot.apple.com`、`siri.apple.com`、`apple-relay.*`、`cp4.cloudflare.com`、`mask.icloud.com`、`openai.com`、`chatgpt.com`、`oaiusercontent.com` 及 `assistantd`/`Siri`/`SiriPreferenceExtension`/`BlackPowderInferenceExtension`/`generativeexperiencesd` 进程排在所有 Apple 直连与 `GEOIP,CN` 规则之前，且没有对 Apple 域名开启 MITM 解密。
+           - `nvram boot-args 2>/dev/null || true`（确认没有残留 `amfi_get_out_of_my_way=1`，该参数会破坏 PCC 远程证明）
+           - 检查本机正在运行的代理客户端（Clash Verge / Mihomo / Surge / Shadowrocket / Stash / Quantumult / Loon / V2Ray 等）的实际生效配置与规则：
+             - 确认是否开启 TUN / 增强模式与节点 UDP 转发（**若使用 Surge，建议只开增强模式并关闭「设为系统代理」**）；
+             - 确认**已关闭之前 wloc 教程残留的任何 Apple 域名 HTTPS MITM 解密模块**（MITM 会破坏 Siri/PCC 证书固定并直接报 connection error）；
+             - 确认已将 `*.ls.apple.com`、`guzzoni.apple.com`、`smoot.apple.com`、`siri.apple.com`、`apple-relay.*`、`cp4.cloudflare.com`、`mask.icloud.com`、`openai.com`、`chatgpt.com`、`oaiusercontent.com` 及 `assistantd`/`Siri`/`SiriPreferenceExtension`/`BlackPowderInferenceExtension`/`generativeexperiencesd` 进程排在所有 Apple 直连与 `GEOIP,CN` 规则之前。
+           - 如本机配合国行解锁项目 `enableMacosAI`（`/Library/Extensions/RegionSpoof.kext`）使用：检查全局 `AppleLanguages` 与 Siri 语言是否为 `English (US)`（新 Siri 白名单仅认英文，中文界面须用 `perapp-zh`），如本地有 `enableMacosAI` 目录可运行只读分类命令 `sudo ./install.sh pcc` 与 `sudo ./install.sh diagnose` 排查 PCC 状态；如出现 `32001 / RATE_LIMITED` 限流请提醒用户**停止连点并等待**、切勿删除证明库；如出现 `PCC_REQUEST_FAILED` 可尝试用户级 `launchctl kickstart -k gui/$(id -u)/com.apple.privatecloudcomputed`、`com.apple.networkserviceproxy`、`com.apple.swtransparencyd`。
         2. **安全红线**：
            - 严禁删除或手动破坏 `/var/db/mac-location-preferences-probe/` 下的 MacGPS 原始备份。
            - 修改任何代理配置或系统文件前必须先备份，且任何涉及 `sudo` 或写入改动的操作都必须先向我解释原因并征得同意。
@@ -1889,9 +1922,13 @@ enum RegionDiagnosticsReader {
         fakeIPDetected: Bool = false,
         proxyMode: ProxyModeKind = .directOrRouter
     ) -> RegionDiagnosticsSnapshot {
-        let globalLocale = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleLocale"] as? String
+        let globalDomain = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)
+        let globalLocale = globalDomain?["AppleLocale"] as? String
         let localeID = (globalLocale?.isEmpty == false ? globalLocale! : Locale.current.identifier)
         let regionCode = extractRegionCode(from: localeID)
+        let primaryLang = (globalDomain?["AppleLanguages"] as? [String])?.first ?? Locale.preferredLanguages.first ?? ""
+        let hasSpoofKext = FileManager.default.fileExists(atPath: "/Library/Extensions/RegionSpoof.kext")
+        let amfiBypass = readAMFIBypassBootArg()
 
         let countrydPath = "/private/var/db/com.apple.countryd/countryCodeCache.plist"
         var st = stat()
@@ -1931,7 +1968,28 @@ enum RegionDiagnosticsReader {
             chatgptReachable: chatgptReachable,
             fakeIPDetected: fakeIPDetected,
             proxyMode: proxyMode,
-            osVersionString: ProcessInfo.processInfo.operatingSystemVersionString
+            osVersionString: ProcessInfo.processInfo.operatingSystemVersionString,
+            amfiBypassDetected: amfiBypass,
+            hasRegionSpoofKext: hasSpoofKext,
+            primaryLanguage: primaryLang
         )
+    }
+
+    private static func readAMFIBypassBootArg() -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/nvram")
+        proc.arguments = ["boot-args"]
+        let out = Pipe()
+        proc.standardOutput = out
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return false }
+            let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            return text.contains("amfi_get_out_of_my_way=1")
+        } catch {
+            return false
+        }
     }
 }

@@ -6,8 +6,8 @@ import MapKit
 import QuartzCore
 import SystemConfiguration
 
-private let appVersionString = "1.4.0-beta.6"
-private let appAgent = "MacGPS/1.4.0-beta.6 (macOS desktop map picker)"
+private let appVersionString = "1.4.0-beta.7"
+private let appAgent = "MacGPS/1.4.0-beta.7 (macOS desktop map picker)"
 private let projectGitHubURL = URL(string: "https://github.com/chuupiAye/macgps")!
 private let defaultSpanMeters: CLLocationDistance = 22_000 // District-level (区级) default view
 
@@ -3337,7 +3337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         guard !busy else { return }
         if activeDiagnosticsSheet != nil { return }
 
-        let sheetWidth: CGFloat = 508
+        let sheetWidth: CGFloat = 536
         let sheet = ClosableSheetWindow(
             contentRect: NSRect(x: 0, y: 0, width: sheetWidth, height: 520),
             styleMask: [.titled],
@@ -3491,7 +3491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             symbol: "globe",
             style: .secondary,
             height: 32,
-            fontSize: 11.5,
+            fontSize: 11,
             target: self,
             action: #selector(quickLocaleActionClicked)
         )
@@ -3501,21 +3501,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             symbol: "arrow.triangle.2.circlepath",
             style: .secondary,
             height: 32,
-            fontSize: 11.5,
+            fontSize: 11,
             target: self,
             action: #selector(clearGeoCacheClicked)
         )
+        let refreshPCCBtn = GlassPillButton(
+            title: "刷新 PCC 服务",
+            symbol: "network",
+            style: .secondary,
+            height: 32,
+            fontSize: 11,
+            target: self,
+            action: #selector(refreshPCCDaemonsClicked)
+        )
+        refreshPCCBtn.toolTip = "免管理员权限重启本机用户级 Siri/PCC 中继守护进程（privatecloudcomputed / networkserviceproxy / swtransparencyd），不删除证明库"
         let copyRulesBtn = GlassPillButton(
             title: "复制代理规则",
             symbol: "doc.on.doc",
             style: .secondary,
             height: 32,
-            fontSize: 11.5,
+            fontSize: 11,
             target: self,
             action: #selector(copyProxyRulesClicked)
         )
         quickRow.addArrangedSubview(localeBtn)
         quickRow.addArrangedSubview(clearGeoBtn)
+        quickRow.addArrangedSubview(refreshPCCBtn)
         quickRow.addArrangedSubview(copyRulesBtn)
 
         let footerRow = NSStackView()
@@ -3764,7 +3775,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         }
         let fakeIPDesc = (!probesLoading && snap.fakeIPDetected) ? " · Fake-IP" : ""
         diagProxyValue?.stringValue = "\(snap.proxyMode.label) · \(siriDesc)\(pccDesc)\(gptDesc)\(fakeIPDesc)"
-        if snap.proxyMode == .systemProxyOnly {
+        if snap.amfiBypassDetected {
+            diagProxyBadge?.stringValue = "⚠ AMFI 异常"
+            diagProxyBadge?.textColor = .systemRed
+        } else if snap.proxyMode == .systemProxyOnly {
             diagProxyBadge?.stringValue = "⚠ 未开 TUN"
             diagProxyBadge?.textColor = .systemOrange
         } else if snap.siriReachable == false || snap.pccRelayReachable == false {
@@ -3780,7 +3794,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             diagProxyBadge?.stringValue = "⚠ 含 Fake-IP"
             diagProxyBadge?.textColor = .systemOrange
         } else {
-            diagProxyBadge?.stringValue = snap.proxyMode == .tunActive ? "✓ TUN 正常" : "✓ 连通正常"
+            let tunOK = (snap.proxyMode == .tunActive || snap.proxyMode == .tunAndSystemProxy)
+            diagProxyBadge?.stringValue = tunOK ? "✓ TUN 正常" : "✓ 连通正常"
             diagProxyBadge?.textColor = .systemGreen
         }
 
@@ -3849,6 +3864,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 self.showToast("已清理 \(removed) 项地图缓存，\(closedNote)重开地图即可刷新")
             } else {
                 self.showToast("地图缓存已清空，\(closedNote)重开地图即可刷新")
+            }
+        }
+    }
+
+    @objc private func refreshPCCDaemonsClicked() {
+        showToast("正在刷新本机 Siri / PCC 中继服务…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let uid = getuid()
+            let services = [
+                "gui/\(uid)/com.apple.privatecloudcomputed",
+                "gui/\(uid)/com.apple.networkserviceproxy",
+                "gui/\(uid)/com.apple.swtransparencyd",
+            ]
+            var restarted = 0
+            for svc in services {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                proc.arguments = ["kickstart", "-k", svc]
+                proc.standardOutput = Pipe()
+                proc.standardError = Pipe()
+                if (try? proc.run()) != nil {
+                    proc.waitUntilExit()
+                    if proc.terminationStatus == 0 { restarted += 1 }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.refreshDiagnostics()
+                if restarted > 0 {
+                    self.showToast("已刷新 \(restarted) 项 Siri/PCC 中继服务（如遇限流请稍等勿连点）")
+                } else {
+                    self.showToast("本机暂未找到可刷新的 PCC 服务（部分服务需 macOS 15/26+）")
+                }
             }
         }
     }
