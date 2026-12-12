@@ -4,21 +4,23 @@ import Foundation
 do {
     let args = Array(CommandLine.arguments.dropFirst())
     let coordinates: (Double, Double)?
-    let targetCountryCode: String?
+    let directive: HelperCountryDirective
     if args == ["restore"] {
         coordinates = nil
-        targetCountryCode = nil
-    } else if args.count == 3, args[0] == "apply",
+        directive = .restore
+    } else if args.count >= 3, args[0] == "apply",
               let lat = Double(args[1]), let lon = Double(args[2]),
               lat.isFinite, lon.isFinite, (-90...90).contains(lat), (-180...180).contains(lon) {
         coordinates = (lat, lon)
-        targetCountryCode = nil
-    } else if args.count == 5, args[0] == "apply", args[3] == "--country",
-              let lat = Double(args[1]), let lon = Double(args[2]),
-              lat.isFinite, lon.isFinite, (-90...90).contains(lat), (-180...180).contains(lon),
-              CountryCodePatcher.isValidCountryCode(args[4]) {
-        coordinates = (lat, lon)
-        targetCountryCode = args[4]
+        if args.count == 3 || (args.count == 4 && args[3] == "--country-keep") {
+            directive = .keep
+        } else if args.count == 4 && args[3] == "--country-restore" {
+            directive = .restore
+        } else if args.count == 5 && args[3] == "--country" && CountryCodePatcher.isValidCountryCode(args[4]) {
+            directive = .apply(args[4])
+        } else {
+            throw AppError("操作参数无效。")
+        }
     } else {
         throw AppError("操作参数无效。")
     }
@@ -34,32 +36,18 @@ do {
     let countryEngine = CountryCacheEngine(SystemCountryCacheStore(), backups)
 
     if let (lat, lon) = coordinates {
-        let locResult = try engine.apply(lat: lat, lon: lon)
-        if let code = targetCountryCode {
-            do {
-                let ccResult = try countryEngine.apply(countryCode: code)
-                print("\(locResult)|\(ccResult)")
-            } catch {
-                let msg = error.localizedDescription.replacingOccurrences(of: "\n", with: " ")
-                print("\(locResult)|country_error:\(msg)")
-            }
-        } else {
-            // If user turned off country-code sync after previously using it, restore original cache cleanly.
-            let ccResult = (try? countryEngine.restore()) ?? "country_nothing"
-            if ccResult == "country_restored" {
-                print("\(locResult)|\(ccResult)")
-            } else {
-                print(locResult)
-            }
-        }
+        print(try HelperCoordinator.runApply(
+            lat: lat,
+            lon: lon,
+            countryDirective: directive,
+            locationEngine: engine,
+            countryEngine: countryEngine
+        ))
     } else {
-        let locResult = try engine.restore()
-        let ccResult = try countryEngine.restore()
-        if ccResult == "country_restored" {
-            print("\(locResult == "nothing" ? "restored" : locResult)|\(ccResult)")
-        } else {
-            print(locResult)
-        }
+        print(try HelperCoordinator.runRestore(
+            locationEngine: engine,
+            countryEngine: countryEngine
+        ))
     }
 } catch {
     fputs(error.localizedDescription + "\n", stderr)
