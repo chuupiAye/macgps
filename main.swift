@@ -5,7 +5,12 @@ import Foundation
 import MapKit
 import QuartzCore
 
-private let appAgent = "MacGPS/1.3 (macOS desktop map picker)"
+private let appVersion: String = {
+    (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+        .flatMap { let t = $0.trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? nil : t }
+        ?? "1.3"
+}()
+private let appAgent = "MacGPS/\(appVersion) (macOS desktop map picker)"
 private let projectGitHubURL = URL(string: "https://github.com/chuupiAye/macgps")!
 private let defaultSpanMeters: CLLocationDistance = 22_000 // District-level (区级) default view
 
@@ -54,6 +59,7 @@ final class AmapRedirectDelegate: NSObject, URLSessionTaskDelegate {
     ) {
         guard let url = request.url,
               let scheme = url.scheme?.lowercased(), (scheme == "https" || scheme == "http"),
+              url.user == nil, url.password == nil,
               let host = url.host, MapShareLinkParser.isAllowedAmapHost(host) else {
             completionHandler(nil)
             return
@@ -61,6 +67,8 @@ final class AmapRedirectDelegate: NSObject, URLSessionTaskDelegate {
         var next = request
         if scheme == "http", var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             comps.scheme = "https"
+            comps.user = nil
+            comps.password = nil
             if let upgraded = comps.url { next.url = upgraded }
         }
         completionHandler(next)
@@ -89,9 +97,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     var revertingCoordinates = false
     var restartRecommended = false
     var toastTimer: DispatchWorkItem?
+    var toastGeneration = 0
+    var silentUpdateTimer: DispatchWorkItem?
     var clickMonitor: Any?
 
     let defaults = UserDefaults.standard
+    let autoUpdater = AutoUpdater()
+    var updateMirror: String = ""
+    var latestReleaseInfo: UpdateReleaseInfo?
+    var isCheckingUpdates = false
+    weak var aboutUpdateStatusLabel: NSTextField?
+    weak var aboutCheckUpdateButton: GlassPillButton?
+    weak var aboutMirrorLabel: NSTextField?
+    weak var aboutDownloadButton: GlassPillButton?
     var searchCache: [String: (date: Date, items: [SearchResultItem])] = [:]
     let amapRedirectDelegate = AmapRedirectDelegate()
     let tileURLCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 0, directory: nil)
@@ -211,6 +229,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
            let engine = MapSearchEngine(rawValue: rawSearch) {
             currentSearchEngine = engine
         }
+        if let rawMirror = defaults.string(forKey: "updateMirror"),
+           case .valid(let normalizedMirror) = UpdateMirrorValidator.validateAndNormalize(rawMirror) {
+            updateMirror = normalizedMirror
+        }
 
         setupMainMenu()
         setupWindow()
@@ -230,10 +252,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+
+        // 6-hour cooldown silent update check shortly after launch (non-blocking)
+        let silentWork = DispatchWorkItem { [weak self] in
+            self?.triggerUpdateCheck(silent: true)
+        }
+        silentUpdateTimer = silentWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: silentWork)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+        silentUpdateTimer?.cancel()
+        silentUpdateTimer = nil
+        toastTimer?.cancel()
+        toastTimer = nil
+        cancelSearch()
+        activeTileOverlay?.invalidate()
+        activeTileOverlay = nil
+        autoUpdater.invalidate()
+        tileSession.invalidateAndCancel()
+        searchSession.invalidateAndCancel()
+        linkSession.invalidateAndCancel()
+        if let clickMonitor {
+            NSEvent.removeMonitor(clickMonitor)
+            self.clickMonitor = nil
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -257,6 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         let appMenu = NSMenu()
         appItem.submenu = appMenu
         appMenu.addItem(withTitle: "关于 MacGPS", action: #selector(about), keyEquivalent: "")
+        appMenu.addItem(withTitle: "检查更新…", action: #selector(checkForUpdatesClicked), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 Mac位置修改", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
@@ -1168,6 +1212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         }
 
         if let oldOverlay = activeTileOverlay {
+            oldOverlay.invalidate()
             mapView.removeOverlay(oldOverlay)
             activeTileOverlay = nil
         }
@@ -1182,13 +1227,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             mapView.preferredConfiguration = MKHybridMapConfiguration(elevationStyle: .flat)
         case .tileOverlay(let spec):
             mapView.preferredConfiguration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .default)
+            weak var weakOverlay: ProviderTileOverlay?
             let overlay = ProviderTileOverlay(
                 spec: spec,
                 isDark: isDarkMode,
                 session: tileSession,
                 userAgent: appAgent
             ) { [weak self] healthy in
-                guard let self, self.activeTileOverlay != nil, self.currentMapProvider.id == newProvider.id else { return }
+                guard let self, let overlay = weakOverlay, self.activeTileOverlay === overlay else { return }
                 if healthy {
                     self.offlineBanner.isHidden = true
                 } else {
@@ -1196,6 +1242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                     self.offlineBanner.isHidden = false
                 }
             }
+            weakOverlay = overlay
             activeTileOverlay = overlay
             mapView.addOverlay(overlay, level: .aboveLabels)
         }
@@ -1369,7 +1416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         let alert = NSAlert()
         alert.messageText = "自定义瓦片地图源"
         alert.informativeText = errorMessage
-            ?? "支持任意 XYZ 或 TMS 瓦片服务（例如天地图、腾讯地图、Mapbox 或自建瓦片）。URL 模板须包含 {z}、{x} 和 {y}（或 {-y}）。"
+            ?? "支持任意 HTTPS 的 XYZ 或 TMS 瓦片服务（例如天地图、腾讯地图、Mapbox 或自建瓦片）。URL 模板须以 https:// 开头并包含 {z}、{x} 和 {y}（或 {-y}）。"
 
         let width: CGFloat = 380
         let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 196))
@@ -1488,22 +1535,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     }
 
     private func centerMap(on point: LocationPoint, spanMeters: CLLocationDistance? = nil, animated: Bool) {
-        let coord = toMapCoordinate(point)
+        let rawCoord = toMapCoordinate(point)
+        guard rawCoord.latitude.isFinite, rawCoord.longitude.isFinite else { return }
+        let safeCoord = CLLocationCoordinate2D(
+            latitude: min(85.0, max(-85.0, rawCoord.latitude)),
+            longitude: min(180.0, max(-180.0, rawCoord.longitude))
+        )
         let meters: CLLocationDistance
         if let spanMeters {
             meters = spanMeters
         } else {
             let currentLatMeters = mapView.region.span.latitudeDelta * 111_000
-            meters = (currentLatMeters > 500 && currentLatMeters < defaultSpanMeters) ? currentLatMeters : defaultSpanMeters
+            meters = (currentLatMeters.isFinite && currentLatMeters > 500 && currentLatMeters < defaultSpanMeters) ? currentLatMeters : defaultSpanMeters
         }
-        let region = MKCoordinateRegion(center: coord, latitudinalMeters: meters, longitudinalMeters: meters)
+        let region = MKCoordinateRegion(center: safeCoord, latitudinalMeters: meters, longitudinalMeters: meters)
+        guard region.span.latitudeDelta.isFinite, region.span.longitudeDelta.isFinite else {
+            mapView.setCenter(safeCoord, animated: animated)
+            return
+        }
         let topLeft = MKMapPoint(CLLocationCoordinate2D(
             latitude: min(85, region.center.latitude + region.span.latitudeDelta / 2),
-            longitude: region.center.longitude - region.span.longitudeDelta / 2
+            longitude: max(-180, region.center.longitude - region.span.longitudeDelta / 2)
         ))
         let bottomRight = MKMapPoint(CLLocationCoordinate2D(
             latitude: max(-85, region.center.latitude - region.span.latitudeDelta / 2),
-            longitude: region.center.longitude + region.span.longitudeDelta / 2
+            longitude: min(180, region.center.longitude + region.span.longitudeDelta / 2)
         ))
         let rect = MKMapRect(
             x: min(topLeft.x, bottomRight.x),
@@ -1572,13 +1628,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
     func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
         if annotation is ActiveLocationAnnotation {
-            let view = mapView.dequeueReusableAnnotationView(withIdentifier: ActivePinAnnotationView.reuseID, for: annotation) as! ActivePinAnnotationView
+            let view = (mapView.dequeueReusableAnnotationView(withIdentifier: ActivePinAnnotationView.reuseID, for: annotation) as? ActivePinAnnotationView)
+                ?? ActivePinAnnotationView(annotation: annotation, reuseIdentifier: ActivePinAnnotationView.reuseID)
             view.annotation = annotation
             view.isDraggable = !busy
             return view
         }
         if let saved = annotation as? SavedPlaceAnnotation {
-            let view = mapView.dequeueReusableAnnotationView(withIdentifier: SavedPinAnnotationView.reuseID, for: annotation) as! SavedPinAnnotationView
+            let view = (mapView.dequeueReusableAnnotationView(withIdentifier: SavedPinAnnotationView.reuseID, for: annotation) as? SavedPinAnnotationView)
+                ?? SavedPinAnnotationView(annotation: saved, reuseIdentifier: SavedPinAnnotationView.reuseID)
             view.annotation = saved
             view.configure(with: saved)
             return view
@@ -1956,6 +2014,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
 
     private func showToast(_ text: String) {
         toastTimer?.cancel()
+        toastGeneration += 1
+        let gen = toastGeneration
         toastLabel.stringValue = text
         toastPill.alphaValue = 0
         toastPill.isHidden = false
@@ -1964,12 +2024,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             toastPill.animator().alphaValue = 1
         }
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, self.toastGeneration == gen else { return }
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.22
                 self.toastPill.animator().alphaValue = 0
             }, completionHandler: { [weak self] in
-                self?.toastPill.isHidden = true
+                guard let self, self.toastGeneration == gen else { return }
+                self.toastPill.isHidden = true
             })
         }
         toastTimer = work
@@ -2185,23 +2246,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
     }
 
     @objc func zoomIn() {
-        guard !busy else { return }
-        let cam = mapView.camera.copy() as! MKMapCamera
+        guard !busy, let cam = mapView.camera.copy() as? MKMapCamera,
+              cam.centerCoordinateDistance.isFinite, cam.centerCoordinateDistance > 0 else { return }
         cam.centerCoordinateDistance = max(250, cam.centerCoordinateDistance * 0.5)
         mapView.setCamera(cam, animated: true)
     }
 
     @objc func zoomOut() {
-        guard !busy else { return }
-        let cam = mapView.camera.copy() as! MKMapCamera
+        guard !busy, let cam = mapView.camera.copy() as? MKMapCamera,
+              cam.centerCoordinateDistance.isFinite, cam.centerCoordinateDistance > 0 else { return }
         cam.centerCoordinateDistance = min(30_000_000, cam.centerCoordinateDistance * 2.0)
         mapView.setCamera(cam, animated: true)
     }
 
     @objc func compassClicked() {
         guard !busy else { return }
-        if abs(mapView.camera.heading) > 0.5 {
-            let cam = mapView.camera.copy() as! MKMapCamera
+        if abs(mapView.camera.heading) > 0.5, let cam = mapView.camera.copy() as? MKMapCamera {
             cam.heading = 0
             mapView.setCamera(cam, animated: true)
             showToast("已恢复正北方向")
@@ -2438,7 +2498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         ])
 
         let titleLabel = makeLabel("MacGPS", size: 19, weight: .bold, color: .labelColor)
-        let subtitleLabel = makeLabel("Mac位置修改 1.3 · macOS 原生模拟定位工具", size: 11.5, weight: .medium, color: .secondaryLabelColor)
+        let subtitleLabel = makeLabel("Mac位置修改 \(appVersion) · macOS 原生模拟定位工具", size: 11.5, weight: .medium, color: .secondaryLabelColor)
 
         let descLabel = makeWrappingLabel(
             "当前底图：\(currentMapProvider.name) · 搜索：\(currentSearchEngine.shortName)\n支持多地图源切换与自定义瓦片；应用或恢复后需重启 Mac 生效。",
@@ -2457,6 +2517,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             action: #selector(starProjectClicked)
         )
         starButton.toolTip = projectGitHubURL.absoluteString
+
+        // Update & mirror controls (Magpie-style 3-way updater)
+        let updateSep = HairlineView()
+        let updateStatusLabel = makeWrappingLabel(formattedUpdateStatusText(), size: 11, color: .secondaryLabelColor)
+        updateStatusLabel.alignment = .center
+        aboutUpdateStatusLabel = updateStatusLabel
+
+        let mirrorDesc = makeLabel(formattedMirrorStatusText(), size: 10.5, weight: .regular, color: .tertiaryLabelColor)
+        mirrorDesc.alignment = .center
+        aboutMirrorLabel = mirrorDesc
+
+        let updateBtnRow = NSStackView()
+        updateBtnRow.orientation = .horizontal
+        updateBtnRow.alignment = .centerY
+        updateBtnRow.distribution = .fillEqually
+        updateBtnRow.spacing = 8
+
+        let checkUpdateBtn = GlassPillButton(
+            title: isCheckingUpdates ? "检查中…" : "检查更新",
+            symbol: "arrow.triangle.2.circlepath",
+            style: .secondary,
+            height: 30,
+            fontSize: 11.5,
+            target: self,
+            action: #selector(checkForUpdatesClicked)
+        )
+        checkUpdateBtn.isEnabled = !isCheckingUpdates
+        aboutCheckUpdateButton = checkUpdateBtn
+
+        let mirrorBtn = GlassPillButton(
+            title: "镜像源",
+            symbol: "bolt.horizontal.circle",
+            style: .subtle,
+            height: 30,
+            fontSize: 11.5,
+            target: self,
+            action: #selector(configureUpdateMirrorClicked)
+        )
+
+        let copyUpgradeBtn = GlassPillButton(
+            title: "升级命令",
+            symbol: "terminal",
+            style: .subtle,
+            height: 30,
+            fontSize: 11.5,
+            target: self,
+            action: #selector(copyUpgradeCommandClicked)
+        )
+
+        updateBtnRow.addArrangedSubview(checkUpdateBtn)
+        updateBtnRow.addArrangedSubview(mirrorBtn)
+        updateBtnRow.addArrangedSubview(copyUpgradeBtn)
+
+        let downloadUpdateBtn = GlassPillButton(
+            title: latestReleaseInfo.map { "下载新版本 \($0.tag)" } ?? "打开发布页",
+            symbol: "arrow.down.circle.fill",
+            style: .primarySuccess,
+            height: 32,
+            fontSize: 12,
+            target: self,
+            action: #selector(openLatestDownloadClicked)
+        )
+        downloadUpdateBtn.isHidden = (latestReleaseInfo == nil)
+        aboutDownloadButton = downloadUpdateBtn
 
         let sep1 = HairlineView()
 
@@ -2486,8 +2610,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         qrImageView.setAccessibilityLabel("联系作者二维码")
         qrCard.addSubview(qrImageView)
         NSLayoutConstraint.activate([
-            qrCard.widthAnchor.constraint(equalToConstant: 156),
-            qrCard.heightAnchor.constraint(equalToConstant: 156),
+            qrCard.widthAnchor.constraint(equalToConstant: 148),
+            qrCard.heightAnchor.constraint(equalToConstant: 148),
             qrImageView.leadingAnchor.constraint(equalTo: qrCard.leadingAnchor, constant: 6),
             qrImageView.trailingAnchor.constraint(equalTo: qrCard.trailingAnchor, constant: -6),
             qrImageView.topAnchor.constraint(equalTo: qrCard.topAnchor, constant: 6),
@@ -2517,6 +2641,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         stack.addArrangedSubview(subtitleLabel)
         stack.addArrangedSubview(descLabel)
         stack.addArrangedSubview(starButton)
+        stack.addArrangedSubview(updateSep)
+        stack.addArrangedSubview(updateStatusLabel)
+        stack.addArrangedSubview(mirrorDesc)
+        stack.addArrangedSubview(updateBtnRow)
+        stack.addArrangedSubview(downloadUpdateBtn)
         stack.addArrangedSubview(sep1)
         stack.addArrangedSubview(contactTitle)
         stack.addArrangedSubview(contactHint)
@@ -2529,11 +2658,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         stack.setCustomSpacing(2, after: titleLabel)
         stack.setCustomSpacing(10, after: subtitleLabel)
         stack.setCustomSpacing(12, after: descLabel)
-        stack.setCustomSpacing(14, after: starButton)
-        stack.setCustomSpacing(12, after: sep1)
+        stack.setCustomSpacing(12, after: starButton)
+        stack.setCustomSpacing(8, after: updateSep)
+        stack.setCustomSpacing(2, after: updateStatusLabel)
+        stack.setCustomSpacing(8, after: mirrorDesc)
+        stack.setCustomSpacing(8, after: updateBtnRow)
+        stack.setCustomSpacing(12, after: downloadUpdateBtn)
+        stack.setCustomSpacing(10, after: sep1)
         stack.setCustomSpacing(2, after: contactTitle)
         stack.setCustomSpacing(10, after: contactHint)
-        stack.setCustomSpacing(14, after: qrCard)
+        stack.setCustomSpacing(12, after: qrCard)
         stack.setCustomSpacing(10, after: sep2)
         stack.setCustomSpacing(12, after: creditLabel)
 
@@ -2548,6 +2682,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             descLabel.widthAnchor.constraint(equalToConstant: contentWidth),
             starButton.widthAnchor.constraint(equalToConstant: contentWidth),
+            updateSep.widthAnchor.constraint(equalToConstant: contentWidth),
+            updateStatusLabel.widthAnchor.constraint(equalToConstant: contentWidth),
+            mirrorDesc.widthAnchor.constraint(equalToConstant: contentWidth),
+            updateBtnRow.widthAnchor.constraint(equalToConstant: contentWidth),
+            downloadUpdateBtn.widthAnchor.constraint(equalToConstant: contentWidth),
             sep1.widthAnchor.constraint(equalToConstant: contentWidth),
             sep2.widthAnchor.constraint(equalToConstant: contentWidth),
             creditLabel.widthAnchor.constraint(equalToConstant: contentWidth),
@@ -2555,7 +2694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         ])
 
         let fitted = root.fittingSize
-        sheet.setContentSize(NSSize(width: sheetWidth, height: max(460, ceil(fitted.height))))
+        sheet.setContentSize(NSSize(width: sheetWidth, height: max(540, ceil(fitted.height))))
         activeAboutSheet = sheet
         window.beginSheet(sheet) { [weak self] _ in
             self?.activeAboutSheet = nil
@@ -2571,6 +2710,136 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
         guard let sheet = activeAboutSheet else { return }
         window.endSheet(sheet)
         activeAboutSheet = nil
+    }
+
+    // MARK: - Magpie-Style Auto Updater
+
+    private func formattedUpdateStatusText() -> String {
+        if isCheckingUpdates {
+            return "正在检查最新版本…"
+        }
+        if let info = latestReleaseInfo {
+            return "发现新版本 \(info.tag)（当前 v\(appVersion)）"
+        }
+        return "自动更新 · 当前版本 v\(appVersion)"
+    }
+
+    private func formattedMirrorStatusText() -> String {
+        updateMirror.isEmpty ? "更新通道：直连 GitHub" : "更新通道：\(updateMirror)"
+    }
+
+    private func refreshAboutUpdateUI() {
+        aboutUpdateStatusLabel?.stringValue = formattedUpdateStatusText()
+        aboutMirrorLabel?.stringValue = formattedMirrorStatusText()
+        aboutCheckUpdateButton?.title = isCheckingUpdates ? "检查中…" : "检查更新"
+        aboutCheckUpdateButton?.isEnabled = !isCheckingUpdates
+        if let info = latestReleaseInfo {
+            aboutDownloadButton?.title = "下载新版本 \(info.tag)"
+            aboutDownloadButton?.isHidden = false
+        } else {
+            aboutDownloadButton?.isHidden = true
+        }
+    }
+
+    @objc func checkForUpdatesClicked() {
+        triggerUpdateCheck(silent: false)
+    }
+
+    @objc private func openLatestDownloadClicked() {
+        let target = latestReleaseInfo?.downloadURL
+            ?? UpdateMirrorValidator.wrapURL("https://github.com/\(AutoUpdater.defaultRepo)/releases/latest", mirrorPrefix: updateMirror)
+        if let url = URL(string: target) {
+            NSWorkspace.shared.open(url)
+            showToast("已在浏览器打开更新下载页")
+        }
+    }
+
+    @objc private func copyUpgradeCommandClicked() {
+        let cmd = UpdateMirrorValidator.installUpgradeCommand(mirrorPrefix: updateMirror)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        showToast("已复制一键升级命令，粘贴到终端回车即可更新")
+    }
+
+    @objc private func configureUpdateMirrorClicked() {
+        let hostWindow: NSWindow = activeAboutSheet ?? window
+        let alert = NSAlert()
+        alert.messageText = "设置更新加速镜像"
+        alert.informativeText = "留空则直连 GitHub；如国内访问慢可填 https://ghfast.top/ 或其他 HTTPS 镜像前缀（会自动剥离误粘贴的 github.com 后缀）。"
+
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        field.stringValue = updateMirror
+        field.placeholderString = "留空直连，或填 https://ghfast.top/"
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        alert.accessoryView = field
+
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "使用 ghfast.top")
+        alert.addButton(withTitle: "恢复直连")
+        alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = field
+
+        alert.beginSheetModal(for: hostWindow) { [weak self] response in
+            guard let self else { return }
+            let rawValue: String
+            switch response {
+            case .alertFirstButtonReturn:
+                rawValue = field.stringValue
+            case .alertSecondButtonReturn:
+                rawValue = UpdateMirrorValidator.defaultPreset
+            case .alertThirdButtonReturn:
+                rawValue = ""
+            default:
+                return
+            }
+            switch UpdateMirrorValidator.validateAndNormalize(rawValue) {
+            case .valid(let normalized):
+                self.updateMirror = normalized
+                self.defaults.set(normalized, forKey: "updateMirror")
+                self.refreshAboutUpdateUI()
+                self.showToast(normalized.isEmpty ? "已切换为直连 GitHub" : "已保存更新镜像：\(normalized)")
+            case .invalid(let msg):
+                self.showToast(msg)
+            }
+        }
+    }
+
+    private func triggerUpdateCheck(silent: Bool) {
+        guard !isCheckingUpdates else { return }
+        isCheckingUpdates = true
+        refreshAboutUpdateUI()
+
+        autoUpdater.checkForUpdates(currentVersion: appVersion, mirrorRaw: updateMirror, silent: silent) { [weak self] outcome in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isCheckingUpdates = false
+                switch outcome {
+                case .updateAvailable(let info):
+                    self.latestReleaseInfo = info
+                    self.refreshAboutUpdateUI()
+                    self.showToast("发现新版本 \(info.tag)（当前 v\(appVersion)），可在「关于 MacGPS」中一键升级")
+                case .upToDate(_, _):
+                    self.latestReleaseInfo = nil
+                    self.refreshAboutUpdateUI()
+                    if !silent {
+                        self.showToast("当前已是最新版本 v\(appVersion)")
+                    }
+                case .skippedCooldown:
+                    self.refreshAboutUpdateUI()
+                case .invalidMirror(let msg):
+                    self.refreshAboutUpdateUI()
+                    if !silent {
+                        self.showToast(msg)
+                    }
+                case .failed(let msg):
+                    self.refreshAboutUpdateUI()
+                    if !silent {
+                        self.showToast(msg)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Search & Map Share Link Resolution
@@ -2631,9 +2900,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                     self.showResultsMessage("暂时无法打开高德短链接，请检查网络，或直接在这里搜索地名。")
                     return
                 }
-                let html = data.flatMap { d -> String? in
-                    let slice = d.prefix(250_000)
-                    return String(data: slice, encoding: .utf8)
+                let html = data.map { d -> String in
+                    String(decoding: d.prefix(250_000), as: UTF8.self)
                 }
                 if case .parsed(let point, let converted, let source) = MapShareLinkParser.parseResolvedAmap(
                     finalURL: finalURL,
@@ -2740,6 +3008,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MKMapViewDelegate, NSW
                 guard let self, id == self.searchID else { return }
                 self.activeLocalSearch = nil
                 guard error == nil, let mapItems = response?.mapItems else {
+                    if let mkErr = error as? MKError, mkErr.code == .placemarkNotFound {
+                        self.showSearchResults([])
+                        return
+                    }
                     self.showSearchResults([], error: "暂时无法搜索，请检查网络、直接点击地图选点或粘贴高德链接。")
                     return
                 }

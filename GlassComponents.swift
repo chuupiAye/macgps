@@ -389,7 +389,15 @@ final class HairlineView: NSView {
 /// Compact quick-jump favorite capsule pill displayed permanently inside the inspector panel.
 final class FavoriteChipButton: NSView {
     var onClick: (() -> Void)?
-    var isEnabled: Bool = true { didSet { alphaValue = isEnabled ? 1.0 : 0.45 } }
+    var isEnabled: Bool = true {
+        didSet {
+            alphaValue = isEnabled ? 1.0 : 0.45
+            if !isEnabled {
+                isHovered = false
+                isPressed = false
+            }
+        }
+    }
     var isActive: Bool = false { didSet { updateBackground() } }
     private var isHovered = false { didSet { updateBackground() } }
     private var isPressed = false { didSet { updateBackground() } }
@@ -483,7 +491,15 @@ final class FavoriteChipButton: NSView {
 /// Clickable row with subtle Liquid Glass hover highlight (used in search results & location records).
 final class InteractiveRowButton: NSView {
     var onClick: (() -> Void)?
-    var isEnabled: Bool = true { didSet { alphaValue = isEnabled ? 1.0 : 0.45 } }
+    var isEnabled: Bool = true {
+        didSet {
+            alphaValue = isEnabled ? 1.0 : 0.45
+            if !isEnabled {
+                isHovered = false
+                isPressed = false
+            }
+        }
+    }
     private var isHovered = false { didSet { updateBackground() } }
     private var isPressed = false { didSet { updateBackground() } }
     private let highlightAccent: Bool
@@ -547,6 +563,12 @@ final class InteractiveRowButton: NSView {
 /// Icon button with hover highlight for floating glass map controls and inspector icons.
 final class GlassIconButton: NSButton {
     private var hovered = false { didSet { updateBackground() } }
+    override var isEnabled: Bool {
+        didSet {
+            if !isEnabled { hovered = false }
+            updateBackground()
+        }
+    }
 
     init(
         symbol: String,
@@ -613,9 +635,22 @@ final class GlassIconButton: NSButton {
 final class CompassDialButton: NSControl {
     var headingDegrees: Double = 0 {
         didSet {
+            guard headingDegrees.isFinite else {
+                headingDegrees = 0
+                return
+            }
             if abs(oldValue - headingDegrees) > 0.25 {
                 needsDisplay = true
             }
+        }
+    }
+    override var isEnabled: Bool {
+        didSet {
+            if !isEnabled {
+                hovered = false
+                pressed = false
+            }
+            needsDisplay = true
         }
     }
     private var hovered = false { didSet { needsDisplay = true } }
@@ -669,7 +704,8 @@ final class CompassDialButton: NSControl {
         }
 
         // Rotate the compass ring & red north marker opposite the map heading
-        let rotationRad = CGFloat(headingDegrees * Double.pi / 180.0)
+        let safeHeading = headingDegrees.isFinite ? headingDegrees : 0
+        let rotationRad = CGFloat(safeHeading * Double.pi / 180.0)
         ctx.saveGState()
         ctx.translateBy(x: center.x, y: center.y)
         ctx.rotate(by: rotationRad)
@@ -1076,6 +1112,8 @@ final class ProviderTileOverlay: MKTileOverlay {
     private let lock = NSLock()
     private var consecutiveFailures = 0
     private var reportedUnhealthy = false
+    private var isInvalidated = false
+    private var activeTasks: [UUID: URLSessionDataTask] = [:]
 
     init(
         spec: TileOverlaySpec,
@@ -1096,23 +1134,59 @@ final class ProviderTileOverlay: MKTileOverlay {
         self.canReplaceMapContent = true
     }
 
+    deinit {
+        invalidate()
+    }
+
+    func invalidate() {
+        lock.lock()
+        isInvalidated = true
+        let tasks = Array(activeTasks.values)
+        activeTasks.removeAll()
+        lock.unlock()
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
     override func url(forTilePath path: MKTileOverlayPath) -> URL {
         spec.resolvedURL(x: path.x, y: path.y, z: path.z, isDark: isDark)
             ?? URL(string: "about:blank")!
     }
 
     override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
+        lock.lock()
+        let cancelledEarly = isInvalidated
+        lock.unlock()
+        if cancelledEarly {
+            result(nil, NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled, userInfo: nil))
+            return
+        }
+
         let tileURL = url(forTilePath: path)
-        guard let scheme = tileURL.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+        guard let scheme = tileURL.scheme?.lowercased(), scheme == "https",
+              let host = tileURL.host, !host.isEmpty,
+              tileURL.user == nil, tileURL.password == nil else {
             recordResult(success: false)
-            result(nil, NSError(domain: "ProviderTileOverlay", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid tile URL"]))
+            result(nil, NSError(domain: "ProviderTileOverlay", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid or non-HTTPS tile URL"]))
             return
         }
         var request = URLRequest(url: tileURL, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 12)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("image/png,image/jpeg,image/webp,image/*;q=0.8", forHTTPHeaderField: "Accept")
 
+        let token = UUID()
         let task = session.dataTask(with: request) { [weak self] data, response, error in
+            if let self {
+                self.lock.lock()
+                self.activeTasks.removeValue(forKey: token)
+                let stopped = self.isInvalidated
+                self.lock.unlock()
+                if stopped {
+                    result(nil, NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled, userInfo: nil))
+                    return
+                }
+            }
             if let error {
                 let nsErr = error as NSError
                 if nsErr.code != NSURLErrorCancelled {
@@ -1139,12 +1213,27 @@ final class ProviderTileOverlay: MKTileOverlay {
             self?.recordResult(success: true)
             result(data, nil)
         }
+
+        lock.lock()
+        if isInvalidated {
+            lock.unlock()
+            task.cancel()
+            result(nil, NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled, userInfo: nil))
+            return
+        }
+        activeTasks[token] = task
+        lock.unlock()
+
         task.resume()
     }
 
     private func recordResult(success: Bool) {
         var shouldNotify: Bool?
         lock.lock()
+        if isInvalidated {
+            lock.unlock()
+            return
+        }
         if success {
             consecutiveFailures = 0
             if reportedUnhealthy {
@@ -1161,7 +1250,13 @@ final class ProviderTileOverlay: MKTileOverlay {
         lock.unlock()
         if let healthy = shouldNotify {
             DispatchQueue.main.async { [weak self] in
-                self?.onHealthChange(healthy)
+                guard let self else { return }
+                self.lock.lock()
+                let stopped = self.isInvalidated
+                self.lock.unlock()
+                if !stopped {
+                    self.onHealthChange(healthy)
+                }
             }
         }
     }

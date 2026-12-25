@@ -249,4 +249,156 @@ test("Nominatim parser and provider disclosure text work cleanly") {
     expect(amapText.contains("高德地图") && amapText.contains("已自动纠偏") && amapText.contains("OSM Nominatim"), "default Amap disclosure reflects active map & search")
 }
 
+test("GCJ-02 inverse does not oscillate near HK/Macau/border boundaries and handles non-finite inputs") {
+    // Regression: calling wgs84ToGcj02 inside gcj02ToWgs84 previously oscillated across bounding box edges
+    for (lat, lon) in [(22.40, 114.452), (22.15, 113.602), (22.099, 113.55), (22.129, 114.10), (39.0, 73.502)] {
+        let out = ChinaCoordinateTransform.gcj02ToWgs84(lat: lat, lon: lon)
+        expect(abs(out.lon - lon) > 0.002 && abs(out.lon - lon) < 0.015, "border point shifted properly without oscillation: \(lat),\(lon)")
+        expect(LocationUILogic.isValidCoordinate(lat: out.lat, lon: out.lon), "border inverse valid")
+    }
+    // Round-trip across major mainland cities
+    for (lat, lon) in [(31.230416, 121.473701), (30.658601, 104.064856), (45.803775, 126.534967), (18.252847, 109.511909), (43.825592, 87.616848)] {
+        let gcj = ChinaCoordinateTransform.wgs84ToGcj02(lat: lat, lon: lon)
+        let back = ChinaCoordinateTransform.gcj02ToWgs84(lat: gcj.lat, lon: gcj.lon)
+        expect(abs(back.lat - lat) < 1e-7 && abs(back.lon - lon) < 1e-7, "city round-trip accurate: \(lat),\(lon)")
+    }
+    // Non-finite and out-of-range inputs never crash or claim mainland China
+    expect(!ChinaCoordinateTransform.isInMainlandChina(lat: .nan, lon: 116.0), "NaN not in China")
+    expect(!ChinaCoordinateTransform.isInMainlandChina(lat: .infinity, lon: 116.0), "Inf not in China")
+    expect(!ChinaCoordinateTransform.isInMainlandChina(lat: 91.0, lon: 116.0), "out-of-range lat not in China")
+    let oob = ChinaCoordinateTransform.wgs84ToGcj02(lat: -90.0, lon: -180.0)
+    expect(oob.lat == -90.0 && oob.lon == -180.0, "polar boundary untouched")
+}
+
+test("Share link parser supports OSM, regional Google Maps, parenthesized Apple/Google URLs, and blocks spoofed hosts") {
+    // OpenStreetMap: marker mlat/mlon wins over #map viewport
+    let osmMarker = "https://www.openstreetmap.org/?mlat=35.681236&mlon=139.767125#map=16/35.0000/139.0000"
+    if case .mapLink(.parsed(let p, let converted, let source)) = LocationUILogic.classifySearchQuery(osmMarker) {
+        expect(!converted && source == "OpenStreetMap" && abs(p.lat - 35.681236) < 1e-6 && abs(p.lon - 139.767125) < 1e-6, "OSM marker parsed")
+    } else { expect(false, "OSM marker should parse") }
+
+    let osmFragment = "https://openstreetmap.org/#map=17/51.50735/-0.12776"
+    if case .mapLink(.parsed(let p, let converted, let source)) = LocationUILogic.classifySearchQuery(osmFragment) {
+        expect(!converted && source == "OpenStreetMap" && abs(p.lat - 51.50735) < 1e-6 && abs(p.lon + 0.12776) < 1e-6, "OSM fragment parsed")
+    } else { expect(false, "OSM fragment should parse") }
+
+    // Google Maps: regional domain + /place/ name + !3d!4d + query/loc/label formats
+    let googlePlace = "https://www.google.co.jp/maps/place/Tokyo+Tower/@35.6585,139.7454,17z/data=!3m1!4b1!4m5!3m4!1s0x0:0x0!8m2!3d35.658581!4d139.745433"
+    if case .mapLink(.parsed(let p, let converted, let source)) = LocationUILogic.classifySearchQuery(googlePlace) {
+        expect(!converted && source == "Google 地图" && p.name == "Tokyo Tower" && abs(p.lat - 35.658581) < 1e-6, "Google regional place parsed")
+    } else { expect(false, "Google regional place should parse") }
+
+    let googleQueryLabel = "https://maps.google.com/?q=loc:37.335556,-122.009167(Apple+Park)"
+    if case .mapLink(.parsed(let p, _, _)) = LocationUILogic.classifySearchQuery(googleQueryLabel) {
+        expect(p.name == "Apple Park" && abs(p.lat - 37.335556) < 1e-6, "Google loc:label parsed")
+    } else { expect(false, "Google loc:label should parse") }
+
+    let googleAPIQuery = "https://www.google.com.hk/maps/search/?api=1&query=22.3193,114.1694"
+    if case .mapLink(.parsed(let p, _, _)) = LocationUILogic.classifySearchQuery(googleAPIQuery) {
+        expect(abs(p.lat - 22.3193) < 1e-6 && abs(p.lon - 114.1694) < 1e-6, "Google api=1 query parsed")
+    } else { expect(false, "Google api=1 query should parse") }
+
+    // Spoofed Google / Amap hostnames rejected
+    expect(LocationUILogic.classifySearchQuery("https://google.com.evil.com/maps/@35.68,139.76,15z") == .mapLink(.unsupportedLink), "spoofed Google host rejected")
+    expect(!MapShareLinkParser.isAllowedAmapHost(".amap.com"), "leading-dot amap host rejected")
+    expect(!MapShareLinkParser.isAllowedAmapHost("..amap.com"), "double-dot amap host rejected")
+    expect(!MapShareLinkParser.isAllowedAmapHost("amap.com.evil.org"), "suffix spoof amap host rejected")
+
+    // Apple Maps wrapped in ASCII parentheses + coordinate-valued q=
+    if case .mapLink(.parsed(let p, _, let source)) = LocationUILogic.classifySearchQuery("(https://maps.apple.com/?q=37.335556,-122.009167)") {
+        expect(source == "Apple 地图" && abs(p.lat - 37.335556) < 1e-6 && p.name == "Apple 地图位置", "parenthesized Apple Maps q=coord parsed")
+    } else { expect(false, "parenthesized Apple Maps link should parse") }
+
+    // Amap: comma inside place name preserved + http short link upgraded & credentials stripped
+    let amapComma = "https://wb.amap.com/?p=B001,31.239703,121.499763,东方明珠,浦东"
+    if case .mapLink(.parsed(let p, let converted, _)) = LocationUILogic.classifySearchQuery(amapComma) {
+        expect(converted && p.name == "东方明珠,浦东", "Amap p= comma name preserved")
+    } else { expect(false, "Amap comma name should parse") }
+
+    if case .mapLink(.needsRedirectResolution(let url, _)) = LocationUILogic.classifySearchQuery("http://user:pass@surl.amap.com/abc") {
+        expect(url.scheme == "https" && url.user == nil && url.password == nil, "Amap short link upgraded to HTTPS without credentials")
+    } else { expect(false, "Amap short link should upgrade and strip credentials") }
+
+    // HTML fallback rejects bogus "l" key match, accepts integer coords
+    let falsePositiveHTML = #"{"lat":39.9,"l":116.4}"#
+    expect(MapShareLinkParser.parseResolvedAmap(finalURL: URL(string: "https://m.amap.com/detail")!, htmlBody: falsePositiveHTML, fallbackName: nil) == nil, "bogus key 'l' rejected")
+    let intCoordHTML = #"{"name":"整数点","lat":30,"lng":120}"#
+    if case .parsed(let p, let converted, _) = MapShareLinkParser.parseResolvedAmap(finalURL: URL(string: "https://m.amap.com/detail")!, htmlBody: intCoordHTML, fallbackName: nil) {
+        expect(converted && p.name == "整数点", "integer HTML coords parsed")
+    } else { expect(false, "integer HTML coords should parse") }
+}
+
+test("Custom tile URL blocks plaintext http://, SSRF hosts, credential injection, subdomain hijacking, and overflow") {
+    // Plaintext HTTP intercepted
+    if case .failure(let err) = CustomMapProviderConfig.validated(name: "HTTP", urlTemplate: "http://tiles.example.com/{z}/{x}/{y}.png", subdomainsText: "", maxZoom: 18, coordinateSystem: .wgs84) {
+        expect(err == .invalidScheme, "plaintext http:// tile URL blocked")
+    } else { expect(false, "http:// must be rejected") }
+
+    // javascript: / file: / data: blocked
+    for badScheme in ["javascript:alert(1)/{z}/{x}/{y}", "file:///etc/{z}/{x}/{y}", "data:text/html,{z}/{x}/{y}"] {
+        if case .failure(let err) = CustomMapProviderConfig.validated(name: "Bad", urlTemplate: badScheme, subdomainsText: "", maxZoom: 18, coordinateSystem: .wgs84) {
+            expect(err == .invalidScheme || err == .invalidURL, "unsafe scheme blocked: \(badScheme)")
+        } else { expect(false, "unsafe scheme must fail: \(badScheme)") }
+    }
+
+    // Subdomain {s} host-hijacking injection blocked
+    for evilSub in ["evil.com#", "a@evil.com", "../etc", "a.b", "-bad", "bad-"] {
+        if case .failure(let err) = CustomMapProviderConfig.validated(name: "Sub", urlTemplate: "https://{s}.tiles.example.com/{z}/{x}/{y}.png", subdomainsText: "a, \(evilSub)", maxZoom: 18, coordinateSystem: .wgs84) {
+            expect(err == .invalidSubdomain, "evil subdomain rejected: \(evilSub)")
+        } else { expect(false, "evil subdomain must fail: \(evilSub)") }
+    }
+
+    // Embedded credentials / whitespace / control chars blocked
+    for badURL in [
+        "https://user:pass@tiles.example.com/{z}/{x}/{y}.png",
+        "https://tiles.example.com/{z}/{x}/{y}.png\r\nX-Inject: 1",
+        "https://tiles.example.com/{z}/{x}/{y}.png\" onclick=1",
+    ] {
+        if case .failure(let err) = CustomMapProviderConfig.validated(name: "Bad", urlTemplate: badURL, subdomainsText: "", maxZoom: 18, coordinateSystem: .wgs84) {
+            expect(err == .invalidURL, "malicious URL rejected: \(badURL)")
+        } else { expect(false, "malicious URL must fail: \(badURL)") }
+    }
+
+    // Loopback / link-local / cloud metadata SSRF hosts blocked
+    for ssrfURL in [
+        "https://localhost/{z}/{x}/{y}.png",
+        "https://127.0.0.1/{z}/{x}/{y}.png",
+        "https://169.254.169.254/{z}/{x}/{y}.png",
+        "https://0.0.0.0/{z}/{x}/{y}.png",
+        "https://[::1]/{z}/{x}/{y}.png",
+    ] {
+        if case .failure(let err) = CustomMapProviderConfig.validated(name: "SSRF", urlTemplate: ssrfURL, subdomainsText: "", maxZoom: 18, coordinateSystem: .wgs84) {
+            expect(err == .unsafeHost, "SSRF host blocked: \(ssrfURL)")
+        } else { expect(false, "SSRF host must fail: \(ssrfURL)") }
+    }
+
+    // TileOverlaySpec bounds, non-HTTPS rejection, and Int overflow safety
+    let httpSpec = TileOverlaySpec(urlTemplate: "http://tiles.example.com/{z}/{x}/{y}.png", darkURLTemplate: nil, subdomains: [], minZoom: 0, maxZoom: 18, coordinateSystem: .wgs84)
+    expect(httpSpec.resolvedURL(x: 1, y: 1, z: 2, isDark: false) == nil, "resolvedURL rejects http://")
+
+    let goodSpec = TileOverlaySpec(urlTemplate: "https://{s}.tiles.example.com/{z}/{x}/{y}.png", darkURLTemplate: nil, subdomains: ["a", "b"], minZoom: 0, maxZoom: 18, coordinateSystem: .wgs84)
+    expect(goodSpec.resolvedURL(x: -1, y: 0, z: 2, isDark: false) == nil, "negative x rejected")
+    expect(goodSpec.resolvedURL(x: 0, y: 0, z: 29, isDark: false) == nil, "excessive zoom rejected")
+    expect(goodSpec.resolvedURL(x: Int.max, y: Int.max, z: 10, isDark: false) != nil, "Int.max addition does not crash")
+}
+
+test("Dictionary decoding rejects Bool-as-NSNumber, field validation handles -0.0, and Nominatim handles malformed JSON") {
+    expect(LocationPoint.fromDictionary(["lat": true, "lon": false, "name": "Bad"]) == nil, "Bool lat/lon rejected")
+    expect(LocationPoint.fromDictionary(["lat": Double.nan, "lon": 0.0]) == nil, "NaN dict rejected")
+    expect(LocationUILogic.initialStatus(for: LocationPoint(lat: 1, lon: 0, name: "A"), lastOperation: ["action": "applied", "lat": true, "lon": false]).title == "尚未应用", "Bool lastOperation ignored")
+
+    // -0.0000001 rounds to 0.0 and preserves existing point name at (0, 0)
+    let origin = LocationPoint(lat: 0, lon: 0, name: "零点")
+    let nearZero = LocationUILogic.validateFields(latText: "-0.0000001", lonText: "–0.0", currentSelection: origin)
+    expect(nearZero?.lat == 0 && nearZero?.lon == 0 && nearZero?.name == "零点", "near-zero negative preserves name & normalizes en-dash")
+
+    // Nominatim malformed, empty, non-array, blank display_name, numeric lat/lon
+    expect(NominatimSearchParser.parse(data: Data(), fallbackQuery: "x").isEmpty, "empty data returns empty")
+    expect(NominatimSearchParser.parse(data: Data("{broken".utf8), fallbackQuery: "x").isEmpty, "malformed JSON returns empty")
+    expect(NominatimSearchParser.parse(data: Data(#"{"error":"rate limited"}"#.utf8), fallbackQuery: "x").isEmpty, "JSON object returns empty")
+    let trickyJSON = #"[{"name":"","display_name":", , ","lat":31.23,"lon":121.47},{"name":"BoolBad","lat":true,"lon":false},{"name":"NaNBad","lat":"NaN","lon":"121.47"}]"#
+    let tricky = NominatimSearchParser.parse(data: Data(trickyJSON.utf8), fallbackQuery: "  ")
+    expect(tricky.count == 1 && tricky[0].name == "未知地点" && abs(tricky[0].lat - 31.23) < 1e-6, "blank display_name falls back cleanly and numeric coords accepted")
+}
+
 print("\(passed) UI logic tests passed.")

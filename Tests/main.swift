@@ -115,4 +115,31 @@ test("Python JSON null backup round-trips; malformed domain rejected") {
     let(_,b,e)=fixtures();b.files["original.json"]=["unexpected":[:]];expectFailure{_=try e.apply(lat:1,lon:2)}
 }
 test("Float formatting differences are accepted during restoration") {var a=simulated(1,2);a[domains[0]]![keys[0]] = .some(Pref(kind:"float",value:"1.000000"));expect(equivalent(a,simulated(1,2)),"float equality")}
+test("Float32 defaults rounding tolerance and boolean equivalence work in equivalent()") {
+    let a = simulated(37.335556, -122.009167)
+    var b = simulated(37.33556, -122.0092)
+    expect(equivalent(a, b), "defaults 7-sig-fig float32 rounding accepted")
+    b[domains[0]]![keys[0]] = .some(Pref(kind: "float", value: "37.34"))
+    expect(!equivalent(a, b), "real coordinate drift rejected")
+    var boolA = emptySnapshot(), boolB = emptySnapshot()
+    boolA[domains[0]]![keys[0]] = .some(Pref(kind: "boolean", value: "1"))
+    boolB[domains[0]]![keys[0]] = .some(Pref(kind: "boolean", value: "true"))
+    expect(equivalent(boolA, boolB), "boolean 1 == true")
+}
+test("Backup validation rejects NaN, Infinity, malformed numbers, and NUL strings") {
+    for bad in [Pref(kind: "float", value: "nan"), Pref(kind: "float", value: "inf"), Pref(kind: "float", value: "abc"), Pref(kind: "integer", value: "1.5"), Pref(kind: "boolean", value: "maybe"), Pref(kind: "string", value: "a\0b")] {
+        var snap = emptySnapshot()
+        snap[domains[0]]![keys[0]] = .some(bad)
+        expectFailure { try validate(snap) }
+        expect(!equivalent(snap, snap), "invalid snapshot never equivalent: \(bad)")
+    }
+}
+test("Negative zero is normalized and backup filenames reject traversal") {
+    let z = simulated(-0.0, -0.0)
+    expect(z[domains[0]]![keys[0]]??.value == "0.0" && z[domains[0]]![keys[1]]??.value == "0.0", "negative zero normalized")
+    expect(isValidBackupFilename("original.json") && isValidBackupFilename("pending.json"), "valid backup names")
+    for bad in ["", ".", "..", "../original.json", "a/b", "x\0y"] {
+        expect(!isValidBackupFilename(bad), "traversal/invalid backup name rejected: \(bad)")
+    }
+}
 print(String(passed) + " tests passed. No system preferences were accessed.")

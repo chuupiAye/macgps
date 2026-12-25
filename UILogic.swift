@@ -1,5 +1,18 @@
 import Foundation
 
+private func nonBoolDouble(_ value: Any?) -> Double? {
+    guard let num = value as? NSNumber else { return nil }
+    if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+    let d = num.doubleValue
+    return d.isFinite ? d : nil
+}
+
+private func nonBoolInt(_ value: Any?) -> Int? {
+    guard let num = value as? NSNumber else { return nil }
+    if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+    return num.intValue
+}
+
 struct LocationPoint: Equatable {
     var lat: Double
     var lon: Double
@@ -32,8 +45,8 @@ struct LocationPoint: Equatable {
     }
 
     static func fromDictionary(_ dict: [String: Any]) -> LocationPoint? {
-        guard let lat = (dict["lat"] as? NSNumber)?.doubleValue,
-              let lon = (dict["lon"] as? NSNumber)?.doubleValue,
+        guard let lat = nonBoolDouble(dict["lat"]),
+              let lon = nonBoolDouble(dict["lon"]),
               LocationUILogic.isValidCoordinate(lat: lat, lon: lon) else { return nil }
         let rawName = dict["name"] as? String ?? "地图选点"
         let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -180,21 +193,28 @@ struct TileOverlaySpec: Equatable {
     let coordinateSystem: MapCoordinateSystem
 
     func resolvedURL(x: Int, y: Int, z: Int, isDark: Bool) -> URL? {
+        guard x >= 0, y >= 0, (0...28).contains(z) else { return nil }
         let template = (isDark ? darkURLTemplate : nil) ?? urlTemplate
         var out = template
         if out.contains("{s}") {
             guard !subdomains.isEmpty else { return nil }
-            let idx = abs(x + y) % subdomains.count
+            let idx = Int((UInt(bitPattern: x) &+ UInt(bitPattern: y)) % UInt(subdomains.count))
             out = out.replacingOccurrences(of: "{s}", with: subdomains[idx])
         }
-        let maxIndex = (z >= 0 && z < 30) ? ((1 << z) - 1) : 0
+        let maxIndex = (1 << z) - 1
         let flippedY = max(0, maxIndex - y)
         out = out
             .replacingOccurrences(of: "{z}", with: String(z))
             .replacingOccurrences(of: "{x}", with: String(x))
             .replacingOccurrences(of: "{-y}", with: String(flippedY))
             .replacingOccurrences(of: "{y}", with: String(y))
-        return URL(string: out)
+        guard let url = URL(string: out),
+              let scheme = url.scheme?.lowercased(), scheme == "https",
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil else {
+            return nil
+        }
+        return url
     }
 }
 
@@ -229,6 +249,31 @@ struct CustomMapProviderConfig: Equatable {
             .filter { !$0.isEmpty }
     }
 
+    static func isValidSubdomainToken(_ token: String) -> Bool {
+        guard !token.isEmpty, token.count <= 32,
+              !token.hasPrefix("-"), !token.hasSuffix("-") else { return false }
+        return token.utf8.allSatisfy { b in
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+        }
+    }
+
+    static func isDisallowedTileHost(_ host: String) -> Bool {
+        let lower = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if lower.isEmpty || lower.hasPrefix(".") || lower.hasSuffix(".") || lower.contains("..") {
+            return true
+        }
+        if lower == "localhost" || lower.hasSuffix(".localhost") || lower == "0.0.0.0" || lower == "::1" || lower == "::" {
+            return true
+        }
+        if lower.hasPrefix("127.") || lower.hasPrefix("169.254.") || lower.hasPrefix("fe80:") || lower.hasPrefix("fc") && lower.contains(":") || lower.hasPrefix("fd") && lower.contains(":") {
+            return true
+        }
+        if !lower.contains(".") && !lower.contains(":") {
+            return true
+        }
+        return false
+    }
+
     static func validated(
         name: String,
         urlTemplate: String,
@@ -238,8 +283,14 @@ struct CustomMapProviderConfig: Equatable {
     ) -> Result<CustomMapProviderConfig, CustomMapConfigError> {
         let trimmedURL = urlTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURL.isEmpty else { return .failure(.emptyURL) }
+        let unsafeTemplateChars = CharacterSet.whitespacesAndNewlines
+            .union(.controlCharacters)
+            .union(CharacterSet(charactersIn: "'\"`<>\\"))
+        if trimmedURL.rangeOfCharacter(from: unsafeTemplateChars) != nil {
+            return .failure(.invalidURL)
+        }
         let lower = trimmedURL.lowercased()
-        guard lower.hasPrefix("https://") || lower.hasPrefix("http://") else {
+        guard lower.hasPrefix("https://") else {
             return .failure(.invalidScheme)
         }
         guard trimmedURL.contains("{z}"),
@@ -248,8 +299,11 @@ struct CustomMapProviderConfig: Equatable {
             return .failure(.missingPlaceholders)
         }
         let parsedSubs = parseSubdomains(subdomainsText)
-        if trimmedURL.contains("{s}") && parsedSubs.isEmpty {
-            return .failure(.missingSubdomains)
+        if trimmedURL.contains("{s}") {
+            guard !parsedSubs.isEmpty else { return .failure(.missingSubdomains) }
+            guard parsedSubs.allSatisfy(isValidSubdomainToken) else { return .failure(.invalidSubdomain) }
+        } else if !parsedSubs.isEmpty && !parsedSubs.allSatisfy(isValidSubdomainToken) {
+            return .failure(.invalidSubdomain)
         }
         let clampedZoom = min(max(maxZoom, 1), 22)
         let testSpec = TileOverlaySpec(
@@ -260,9 +314,18 @@ struct CustomMapProviderConfig: Equatable {
             maxZoom: clampedZoom,
             coordinateSystem: coordinateSystem
         )
-        guard let sampleURL = testSpec.resolvedURL(x: 1, y: 1, z: 2, isDark: false),
-              let host = sampleURL.host, !host.isEmpty else {
-            return .failure(.invalidURL)
+        let sampleCount = max(1, parsedSubs.count)
+        for i in 0..<sampleCount {
+            guard let sampleURL = testSpec.resolvedURL(x: i, y: 0, z: 2, isDark: false),
+                  let comps = URLComponents(url: sampleURL, resolvingAgainstBaseURL: false),
+                  comps.scheme?.lowercased() == "https",
+                  comps.user == nil, comps.password == nil,
+                  let host = comps.host, !host.isEmpty else {
+                return .failure(.invalidURL)
+            }
+            if isDisallowedTileHost(host) {
+                return .failure(.unsafeHost)
+            }
         }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = trimmedName.isEmpty ? "自定义地图" : String(trimmedName.prefix(40))
@@ -289,7 +352,7 @@ struct CustomMapProviderConfig: Equatable {
         guard let urlTemplate = dict["urlTemplate"] as? String else { return nil }
         let name = dict["name"] as? String ?? "自定义地图"
         let subdomainsText = dict["subdomains"] as? String ?? ""
-        let maxZoom = (dict["maxZoom"] as? NSNumber)?.intValue ?? 18
+        let maxZoom = nonBoolInt(dict["maxZoom"]) ?? 18
         let coordRaw = dict["coordinateSystem"] as? String ?? MapCoordinateSystem.wgs84.rawValue
         let coordSys = MapCoordinateSystem(rawValue: coordRaw) ?? .wgs84
         if case .success(let config) = validated(
@@ -310,6 +373,8 @@ enum CustomMapConfigError: Error, Equatable {
     case invalidScheme
     case missingPlaceholders
     case missingSubdomains
+    case invalidSubdomain
+    case unsafeHost
     case invalidURL
 
     var message: String {
@@ -317,13 +382,17 @@ enum CustomMapConfigError: Error, Equatable {
         case .emptyURL:
             return "请输入瓦片 URL 模板。"
         case .invalidScheme:
-            return "瓦片 URL 必须以 https:// 或 http:// 开头。"
+            return "出于安全考虑，瓦片 URL 必须以 https:// 开头。"
         case .missingPlaceholders:
             return "瓦片 URL 模板必须包含 {z}、{x} 和 {y}（或 {-y}）占位符。"
         case .missingSubdomains:
             return "模板包含 {s} 占位符，请填写至少一个子域（例如 a,b,c 或 1,2,3,4）。"
+        case .invalidSubdomain:
+            return "子域仅允许字母、数字和连字符（例如 a,b,c 或 1,2,3,4）。"
+        case .unsafeHost:
+            return "不允许使用本机回环或链路本地地址作为瓦片地图源。"
         case .invalidURL:
-            return "瓦片 URL 格式无效，请检查域名和路径。"
+            return "瓦片 URL 格式无效，请检查域名、路径，并勿包含空格或账密。"
         }
     }
 }
@@ -537,22 +606,41 @@ enum MapProviderCatalog {
 }
 
 enum NominatimSearchParser {
+    private static func parseDouble(_ value: Any?) -> Double? {
+        if let str = value as? String {
+            return Double(str.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nonBoolDouble(value)
+    }
+
     static func parse(data: Data, fallbackQuery: String) -> [SearchResultItem] {
-        guard let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+        guard !data.isEmpty,
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return []
         }
+        let cleanedFallback = fallbackQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         return raw.prefix(6).compactMap { entry in
-            guard let latStr = entry["lat"] as? String,
-                  let lonStr = entry["lon"] as? String,
-                  let lat = Double(latStr),
-                  let lon = Double(lonStr),
+            guard let lat = parseDouble(entry["lat"]),
+                  let lon = parseDouble(entry["lon"]),
                   LocationUILogic.isValidCoordinate(lat: lat, lon: lon) else {
                 return nil
             }
             let displayName = (entry["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let rawName = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let parts = displayName.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            let name = !rawName.isEmpty ? rawName : (parts.first ?? fallbackQuery)
+            let parts = displayName
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let name: String
+            if !rawName.isEmpty {
+                name = rawName
+            } else if let first = parts.first {
+                name = first
+            } else if !cleanedFallback.isEmpty {
+                name = cleanedFallback
+            } else {
+                name = "未知地点"
+            }
             let detail: String
             if parts.count > 1 {
                 let tail = (parts.first == name) ? Array(parts.dropFirst()) : parts
@@ -577,7 +665,8 @@ enum ChinaCoordinateTransform {
 
     /// Returns true for mainland China, excluding Hong Kong, Macau, and Taiwan where GCJ-02 shift does not apply.
     static func isInMainlandChina(lat: Double, lon: Double) -> Bool {
-        guard (18.0...53.6).contains(lat), (73.5...135.1).contains(lon) else { return false }
+        guard lat.isFinite, lon.isFinite,
+              (18.0...53.6).contains(lat), (73.5...135.1).contains(lon) else { return false }
         // Exclude Hong Kong
         if (22.13...22.56).contains(lat), (113.82...114.45).contains(lon) { return false }
         // Exclude Macau
@@ -590,23 +679,30 @@ enum ChinaCoordinateTransform {
     static func wgs84ToGcj02(lat: Double, lon: Double) -> (lat: Double, lon: Double) {
         guard isInMainlandChina(lat: lat, lon: lon) else { return (lat, lon) }
         let d = delta(lat: lat, lon: lon)
-        return (lat + d.lat, lon + d.lon)
+        return (
+            min(90.0, max(-90.0, lat + d.lat)),
+            min(180.0, max(-180.0, lon + d.lon))
+        )
     }
 
-    /// Iterative inverse of wgs84ToGcj02 (sub-centimeter round-trip accuracy).
+    /// Iterative inverse of wgs84ToGcj02 (sub-centimeter round-trip accuracy, oscillation-free near borders).
     static func gcj02ToWgs84(lat: Double, lon: Double) -> (lat: Double, lon: Double) {
         guard isInMainlandChina(lat: lat, lon: lon) else { return (lat, lon) }
         var wLat = lat
         var wLon = lon
-        for _ in 0..<8 {
-            let g = wgs84ToGcj02(lat: wLat, lon: wLon)
-            let dLat = g.lat - lat
-            let dLon = g.lon - lon
+        for _ in 0..<10 {
+            let d = delta(lat: wLat, lon: wLon)
+            let dLat = (wLat + d.lat) - lat
+            let dLon = (wLon + d.lon) - lon
             wLat -= dLat
             wLon -= dLon
             if abs(dLat) < 1e-10 && abs(dLon) < 1e-10 { break }
         }
-        return (wLat, wLon)
+        guard wLat.isFinite, wLon.isFinite else { return (lat, lon) }
+        return (
+            min(90.0, max(-90.0, wLat)),
+            min(180.0, max(-180.0, wLon))
+        )
     }
 
     private static func delta(lat: Double, lon: Double) -> (lat: Double, lon: Double) {
@@ -638,24 +734,62 @@ enum ChinaCoordinateTransform {
     }
 }
 
-/// Parses Amap (高德), Apple Maps, and Google Maps share links or pasted share snippets.
+/// Parses Amap (高德), Apple Maps, Google Maps, and OpenStreetMap share links or pasted share snippets.
 enum MapShareLinkParser {
-    private static let urlRegex = try! NSRegularExpression(pattern: #"https?://[^\s\u3000<>"'）)】」』》]+"#)
+    private static let urlRegex = try! NSRegularExpression(pattern: #"https?://[^\s\u3000<>"'）】」』》]+"#)
     private static let atCoordRegex = try! NSRegularExpression(pattern: #"@([+-]?\d+(?:\.\d+)?),([+-]?\d+(?:\.\d+)?)"#)
     private static let googleBangRegex = try! NSRegularExpression(pattern: #"!3d([+-]?\d+(?:\.\d+)?)!4d([+-]?\d+(?:\.\d+)?)"#)
-    private static let htmlLatLonRegex = try! NSRegularExpression(pattern: #""lat"\s*:\s*"?([+-]?\d+\.\d+)"?[^\}]{0,120}"lo?ng?"\s*:\s*"?([+-]?\d+\.\d+)"?"#)
-    private static let htmlLonLatRegex = try! NSRegularExpression(pattern: #""lo?ng?"\s*:\s*"?([+-]?\d+\.\d+)"?[^\}]{0,120}"lat"\s*:\s*"?([+-]?\d+\.\d+)"?"#)
-    private static let htmlLocationRegex = try! NSRegularExpression(pattern: #""location"\s*:\s*"([+-]?\d+\.\d+),([+-]?\d+\.\d+)""#)
+    private static let googlePlaceRegex = try! NSRegularExpression(pattern: #"/maps/place/([^/@?#]+)"#)
+    private static let osmMapFragmentRegex = try! NSRegularExpression(pattern: #"map=\d+(?:\.\d+)?/([+-]?\d+(?:\.\d+)?)/([+-]?\d+(?:\.\d+)?)"#)
+    private static let htmlLatLonRegex = try! NSRegularExpression(pattern: #""lat"\s*:\s*"?([+-]?\d+(?:\.\d+)?)"?[^\}]{0,120}"(?:lon|lng|longitude)"\s*:\s*"?([+-]?\d+(?:\.\d+)?)"?"#)
+    private static let htmlLonLatRegex = try! NSRegularExpression(pattern: #""(?:lon|lng|longitude)"\s*:\s*"?([+-]?\d+(?:\.\d+)?)"?[^\}]{0,120}"lat"\s*:\s*"?([+-]?\d+(?:\.\d+)?)"?"#)
+    private static let htmlLocationRegex = try! NSRegularExpression(pattern: #""location"\s*:\s*"([+-]?\d+(?:\.\d+)?),([+-]?\d+(?:\.\d+)?)""#)
     private static let htmlNameRegex = try! NSRegularExpression(pattern: #""(?:name|poiname|title)"\s*:\s*"([^"\\]{1,120})""#)
+    private static let coordWithOptionalLabelRegex = try! NSRegularExpression(pattern: #"^(?:loc:)?([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)(?:\s*\(([^)]{1,120})\))?$"#, options: [.caseInsensitive])
 
     static let allowedAmapHosts: Set<String> = [
         "surl.amap.com", "uri.amap.com", "ditu.amap.com",
         "m.amap.com", "www.amap.com", "amap.com", "wb.amap.com",
     ]
 
+    private static let allowedGoogleRoots: Set<String> = [
+        "google.com", "google.cn", "google.co.jp", "google.co.uk",
+        "google.com.hk", "google.com.tw", "google.de", "google.fr",
+        "google.ca", "google.com.au", "google.com.sg", "google.co.kr",
+    ]
+
+    private static func isSafeDNSName(_ lower: String) -> Bool {
+        guard !lower.isEmpty, lower.count <= 253,
+              !lower.hasPrefix("."), !lower.hasSuffix("."),
+              !lower.contains("..") else { return false }
+        return lower.utf8.allSatisfy { b in
+            (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || b == 45 || b == 46
+        }
+    }
+
     static func isAllowedAmapHost(_ host: String) -> Bool {
         let lower = host.lowercased()
+        guard isSafeDNSName(lower) else { return false }
         return allowedAmapHosts.contains(lower) || lower.hasSuffix(".amap.com")
+    }
+
+    static func isAllowedGoogleMapsHost(_ host: String, path: String) -> Bool {
+        let lower = host.lowercased()
+        guard isSafeDNSName(lower) else { return false }
+        for root in allowedGoogleRoots {
+            if lower == "maps.\(root)" || lower == "ditu.\(root)" {
+                return true
+            }
+            if (lower == root || lower == "www.\(root)") && path.hasPrefix("/maps") {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isAllowedOpenStreetMapHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        return lower == "openstreetmap.org" || lower == "www.openstreetmap.org"
     }
 
     static func extractFirstURL(from text: String) -> (url: URL, surroundingName: String?)? {
@@ -664,8 +798,18 @@ enum MapShareLinkParser {
             return nil
         }
         var raw = ns.substring(with: match.range)
-        while let last = raw.last, ".,;!?。，；！？".contains(last) {
-            raw.removeLast()
+        while let last = raw.last {
+            if ".,;!?。，；！？".contains(last) {
+                raw.removeLast()
+            } else if last == ")" && raw.filter({ $0 == ")" }).count > raw.filter({ $0 == "(" }).count {
+                raw.removeLast()
+            } else if last == "]" && raw.filter({ $0 == "]" }).count > raw.filter({ $0 == "[" }).count {
+                raw.removeLast()
+            } else if last == "}" && raw.filter({ $0 == "}" }).count > raw.filter({ $0 == "{" }).count {
+                raw.removeLast()
+            } else {
+                break
+            }
         }
         guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http", url.host != nil else {
@@ -686,7 +830,7 @@ enum MapShareLinkParser {
             }
         }
         cleaned = cleaned
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "】」』：:,-—")))
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "】」』：:,-—([")))
         if cleaned.isEmpty || cleaned.count > 80 { return nil }
         return cleaned
     }
@@ -704,9 +848,13 @@ enum MapShareLinkParser {
                 return parsed
             }
             var httpsURL = url
-            if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false), comps.scheme?.lowercased() == "http" {
-                comps.scheme = "https"
-                if let upgraded = comps.url { httpsURL = upgraded }
+            if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                if comps.scheme?.lowercased() == "http" {
+                    comps.scheme = "https"
+                }
+                comps.user = nil
+                comps.password = nil
+                if let sanitized = comps.url { httpsURL = sanitized }
             }
             return .needsRedirectResolution(url: httpsURL, fallbackName: fallbackName)
         }
@@ -718,9 +866,15 @@ enum MapShareLinkParser {
             return .unsupportedLink
         }
 
-        if (host == "maps.google.com" || host == "www.google.com" || host == "google.com"),
-           (host == "maps.google.com" || url.path.hasPrefix("/maps")) {
+        if isAllowedGoogleMapsHost(host, path: url.path) {
             if let parsed = parseGoogleMapsURL(url, fallbackName: fallbackName) {
+                return parsed
+            }
+            return .unsupportedLink
+        }
+
+        if isAllowedOpenStreetMapHost(host) {
+            if let parsed = parseOpenStreetMapURL(url, fallbackName: fallbackName) {
                 return parsed
             }
             return .unsupportedLink
@@ -801,11 +955,14 @@ enum MapShareLinkParser {
 
         // 3. p=poiid,lat,lon,name (wb.amap.com redirect format)
         if let pVal = param(["p"]) {
-            let parts = pVal.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+            let parts = pVal.split(separator: ",", omittingEmptySubsequences: false).map { String($0).trimmingCharacters(in: .whitespaces) }
             if parts.count >= 3, let first = Double(parts[1]), let second = Double(parts[2]) {
                 let (lat, lon) = resolveLatLonOrder(first, second)
                 if LocationUILogic.isValidCoordinate(lat: lat, lon: lon) {
-                    if name == nil, parts.count >= 4, !parts[3].isEmpty { name = parts[3] }
+                    if name == nil, parts.count >= 4 {
+                        let joined = parts.dropFirst(3).joined(separator: ",").trimmingCharacters(in: .whitespaces)
+                        if !joined.isEmpty { name = joined }
+                    }
                     return makeAmapResult(gcjLat: lat, gcjLon: lon, name: name)
                 }
             }
@@ -813,11 +970,14 @@ enum MapShareLinkParser {
 
         // 4. q=lat,lon or q=lat,lon,name (wb.amap.com/?q=lat,lon,name)
         if let qVal = param(["q"]) {
-            let parts = qVal.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+            let parts = qVal.split(separator: ",", omittingEmptySubsequences: false).map { String($0).trimmingCharacters(in: .whitespaces) }
             if parts.count >= 2, let first = Double(parts[0]), let second = Double(parts[1]) {
                 let (lat, lon) = resolveLatLonOrder(first, second)
                 if LocationUILogic.isValidCoordinate(lat: lat, lon: lon) {
-                    if name == nil, parts.count >= 3, !parts[2].isEmpty { name = parts[2] }
+                    if name == nil, parts.count >= 3 {
+                        let joined = parts.dropFirst(2).joined(separator: ",").trimmingCharacters(in: .whitespaces)
+                        if !joined.isEmpty { name = joined }
+                    }
                     return makeAmapResult(gcjLat: lat, gcjLon: lon, name: name)
                 }
             }
@@ -863,24 +1023,50 @@ enum MapShareLinkParser {
         )
     }
 
+    private static func parseCoordPairWithLabel(_ raw: String) -> (lat: Double, lon: Double, label: String?)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ns = trimmed as NSString
+        guard let m = coordWithOptionalLabelRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+              let lat = Double(ns.substring(with: m.range(at: 1))),
+              let lon = Double(ns.substring(with: m.range(at: 2))),
+              LocationUILogic.isValidCoordinate(lat: lat, lon: lon) else {
+            return nil
+        }
+        var label: String?
+        if m.range(at: 3).location != NSNotFound {
+            let candidate = ns.substring(with: m.range(at: 3))
+                .replacingOccurrences(of: "+", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty { label = candidate }
+        }
+        return (lat, lon, label)
+    }
+
     private static func parseAppleMapsURL(_ url: URL, fallbackName: String?) -> ShareLinkParseResult? {
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         let items = comps.queryItems ?? []
         func param(_ keys: [String]) -> String? {
             for k in keys {
                 if let v = items.first(where: { $0.name.lowercased() == k })?.value, !v.isEmpty {
-                    return v.removingPercentEncoding ?? v
+                    return v
                 }
             }
             return nil
         }
-        guard let ll = param(["ll", "coordinate", "sll"]) else { return nil }
-        let parts = ll.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
-        guard parts.count == 2, let lat = Double(parts[0]), let lon = Double(parts[1]),
-              LocationUILogic.isValidCoordinate(lat: lat, lon: lon) else { return nil }
-        let name = param(["q", "name", "address"]) ?? fallbackName ?? "Apple 地图位置"
+        var parsed: (lat: Double, lon: Double, label: String?)?
+        var usedQForCoords = false
+        for key in ["ll", "coordinate", "sll", "daddr", "q"] {
+            if let val = param([key]), let pair = parseCoordPairWithLabel(val) {
+                parsed = pair
+                usedQForCoords = (key == "q")
+                break
+            }
+        }
+        guard let coord = parsed else { return nil }
+        let nameParam = usedQForCoords ? param(["name", "address"]) : param(["q", "name", "address"])
+        let name = nameParam ?? coord.label ?? fallbackName ?? "Apple 地图位置"
         return .parsed(
-            point: LocationPoint(lat: lat, lon: lon, name: String(name.prefix(160))),
+            point: LocationPoint(lat: coord.lat, lon: coord.lon, name: String(name.prefix(160))),
             convertedFromGCJ02: false,
             source: "Apple 地图"
         )
@@ -892,6 +1078,7 @@ enum MapShareLinkParser {
         let range = NSRange(location: 0, length: ns.length)
 
         var coords: (Double, Double)?
+        var queryLabel: String?
         if let m = googleBangRegex.firstMatch(in: str, range: range),
            let lat = Double(ns.substring(with: m.range(at: 1))),
            let lon = Double(ns.substring(with: m.range(at: 2))),
@@ -902,26 +1089,73 @@ enum MapShareLinkParser {
                   let lon = Double(ns.substring(with: m.range(at: 2))),
                   LocationUILogic.isValidCoordinate(lat: lat, lon: lon) {
             coords = (lat, lon)
-        } else if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                  let q = comps.queryItems?.first(where: { $0.name == "q" || $0.name == "ll" })?.value {
-            let parts = q.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
-            if parts.count == 2, let lat = Double(parts[0]), let lon = Double(parts[1]),
-               LocationUILogic.isValidCoordinate(lat: lat, lon: lon) {
-                coords = (lat, lon)
+        } else if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            let items = comps.queryItems ?? []
+            for key in ["q", "query", "ll", "center", "destination", "daddr"] {
+                if let val = items.first(where: { $0.name.lowercased() == key })?.value,
+                   let pair = parseCoordPairWithLabel(val) {
+                    coords = (pair.lat, pair.lon)
+                    queryLabel = pair.label
+                    break
+                }
             }
         }
         guard let (lat, lon) = coords else { return nil }
-        let title = fallbackName ?? "Google 地图位置"
+
+        var placeName: String?
+        if let m = googlePlaceRegex.firstMatch(in: url.path, range: NSRange(location: 0, length: (url.path as NSString).length)) {
+            let rawSeg = (url.path as NSString).substring(with: m.range(at: 1))
+            let decoded = rawSeg.replacingOccurrences(of: "+", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !decoded.isEmpty && parseCoordPairWithLabel(decoded) == nil {
+                placeName = decoded
+            }
+        }
+        let title = queryLabel ?? placeName ?? fallbackName ?? "Google 地图位置"
         return .parsed(
             point: LocationPoint(lat: lat, lon: lon, name: String(title.prefix(160))),
             convertedFromGCJ02: false,
             source: "Google 地图"
         )
     }
+
+    private static func parseOpenStreetMapURL(_ url: URL, fallbackName: String?) -> ShareLinkParseResult? {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        let items = comps.queryItems ?? []
+        func param(_ name: String) -> String? {
+            items.first(where: { $0.name.lowercased() == name })?.value
+        }
+
+        var coords: (Double, Double)?
+        if let latStr = param("mlat"), let lonStr = param("mlon"),
+           let lat = Double(latStr), let lon = Double(lonStr),
+           LocationUILogic.isValidCoordinate(lat: lat, lon: lon) {
+            coords = (lat, lon)
+        } else if let latStr = param("lat"), let lonStr = param("lon"),
+                  let lat = Double(latStr), let lon = Double(lonStr),
+                  LocationUILogic.isValidCoordinate(lat: lat, lon: lon) {
+            coords = (lat, lon)
+        } else if let frag = comps.fragment {
+            let ns = frag as NSString
+            if let m = osmMapFragmentRegex.firstMatch(in: frag, range: NSRange(location: 0, length: ns.length)),
+               let lat = Double(ns.substring(with: m.range(at: 1))),
+               let lon = Double(ns.substring(with: m.range(at: 2))),
+               LocationUILogic.isValidCoordinate(lat: lat, lon: lon) {
+                coords = (lat, lon)
+            }
+        }
+        guard let (lat, lon) = coords else { return nil }
+        let title = fallbackName ?? "OpenStreetMap 位置"
+        return .parsed(
+            point: LocationPoint(lat: lat, lon: lon, name: String(title.prefix(160))),
+            convertedFromGCJ02: false,
+            source: "OpenStreetMap"
+        )
+    }
 }
 
 enum LocationUILogic {
-    static let privacyDisclosure = "地图与搜索由系统 Apple 地图提供；支持直接粘贴高德 / 苹果 / Google 分享链接。"
+    static let privacyDisclosure = "地图与搜索由系统 Apple 地图提供；支持直接粘贴高德 / 苹果 / Google / OSM 分享链接。"
     static let invalidCoordinateError = "请输入有效坐标：纬度 −90～90，经度 −180～180。"
 
     static func disclosureText(mapProvider: MapProvider, searchEngine: MapSearchEngine) -> String {
@@ -929,7 +1163,7 @@ enum LocationUILogic {
             return privacyDisclosure
         }
         let coordHint = mapProvider.coordinateSystem == .gcj02 ? "（已自动纠偏）" : ""
-        return "底图：\(mapProvider.shortName)\(coordHint) · 搜索：\(searchEngine.shortName)；支持粘贴高德 / 苹果 / Google 分享链接。"
+        return "底图：\(mapProvider.shortName)\(coordHint) · 搜索：\(searchEngine.shortName)；支持粘贴高德 / 苹果 / Google / OSM 分享链接。"
     }
 
     private static let decimalRegex = try! NSRegularExpression(pattern: #"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$"#)
@@ -948,6 +1182,7 @@ enum LocationUILogic {
     static func normalizeCoord(_ text: String) -> String {
         text.precomposedStringWithCompatibilityMapping
             .replacingOccurrences(of: "−", with: "-")
+            .replacingOccurrences(of: "–", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -964,12 +1199,14 @@ enum LocationUILogic {
               isValidCoordinate(lat: rawLat, lon: rawLon) else {
             return nil
         }
-        let latFormatted = String(format: "%.6f", rawLat)
-        let lonFormatted = String(format: "%.6f", rawLon)
-        let same = latFormatted == currentSelection.formattedLat && lonFormatted == currentSelection.formattedLon
-        guard var roundedLat = Double(latFormatted), var roundedLon = Double(lonFormatted) else { return nil }
+        let latFormattedRaw = String(format: "%.6f", rawLat)
+        let lonFormattedRaw = String(format: "%.6f", rawLon)
+        guard var roundedLat = Double(latFormattedRaw), var roundedLon = Double(lonFormattedRaw) else { return nil }
         if roundedLat == 0 { roundedLat = 0 }
         if roundedLon == 0 { roundedLon = 0 }
+        let latFormatted = String(format: "%.6f", roundedLat)
+        let lonFormatted = String(format: "%.6f", roundedLon)
+        let same = latFormatted == currentSelection.formattedLat && lonFormatted == currentSelection.formattedLon
         return LocationPoint(lat: roundedLat, lon: roundedLon, name: same ? currentSelection.name : "坐标选点")
     }
 
@@ -1017,8 +1254,8 @@ enum LocationUILogic {
             return StatusMessage(title: "尚未应用", detail: "选点不会立即更改系统定位。", tone: .neutral)
         }
         let action = last["action"] as? String
-        let lat = (last["lat"] as? NSNumber)?.doubleValue
-        let lon = (last["lon"] as? NSNumber)?.doubleValue
+        let lat = nonBoolDouble(last["lat"])
+        let lon = nonBoolDouble(last["lon"])
         if action == "applied", let lat, let lon,
            abs(lat - selection.lat) < 1e-6 && abs(lon - selection.lon) < 1e-6 {
             return StatusMessage(title: "上次操作：已应用此位置", detail: "重启后请在地图中验证实际定位。", tone: .neutral)

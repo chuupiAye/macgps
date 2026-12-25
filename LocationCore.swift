@@ -12,12 +12,34 @@ struct AppError: Error, LocalizedError {
 struct Pref: Codable, Equatable { let kind: String; let value: String }
 // A nil preference is encoded as JSON null, matching the original Python backup.
 typealias Snapshot = [String: [String: Pref?]]
+func parseBooleanPref(_ raw: String) -> Bool? {
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "1", "true", "yes": return true
+    case "0", "false", "no": return false
+    default: return nil
+    }
+}
+func isValidBackupFilename(_ name: String) -> Bool {
+    !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
+}
 func validate(_ data: Snapshot) throws {
     guard Set(data.keys) == Set(domains) else { throw AppError("备份的配置域不正确。") }
     for values in data.values {
         guard Set(values.keys) == Set(keys) else { throw AppError("备份的配置项不完整。") }
         for item in values.values.compactMap({ $0 }) {
             guard kindFlags[item.kind] != nil else { throw AppError("备份包含不支持的数据类型。") }
+            switch item.kind {
+            case "float":
+                guard let v = Double(item.value), v.isFinite else { throw AppError("备份包含无效的浮点数值。") }
+            case "integer":
+                guard Int64(item.value) != nil else { throw AppError("备份包含无效的整数值。") }
+            case "boolean":
+                guard parseBooleanPref(item.value) != nil else { throw AppError("备份包含无效的布尔值。") }
+            case "string":
+                guard !item.value.contains("\0") else { throw AppError("备份包含无效的字符串值。") }
+            default:
+                throw AppError("备份包含不支持的数据类型。")
+            }
         }
     }
 }
@@ -26,16 +48,24 @@ func equivalent(_ a: Snapshot, _ b: Snapshot) -> Bool {
     for d in domains { for k in keys {
         let x = a[d]![k]!, y = b[d]![k]!
         if x == y { continue }
-        if let x, let y, x.kind == "float", y.kind == "float", let xv = Double(x.value), let yv = Double(y.value), xv == yv { continue }
+        if let x, let y, x.kind == y.kind {
+            if x.kind == "float", let xv = Double(x.value), let yv = Double(y.value),
+               xv.isFinite, yv.isFinite,
+               abs(xv - yv) <= max(1e-6, max(abs(xv), abs(yv)) * 1e-6) { continue }
+            if x.kind == "integer", let xv = Int64(x.value), let yv = Int64(y.value), xv == yv { continue }
+            if x.kind == "boolean", let xv = parseBooleanPref(x.value), let yv = parseBooleanPref(y.value), xv == yv { continue }
+        }
         return false
     } }
     return true
 }
 func simulated(_ lat: Double, _ lon: Double) -> Snapshot {
+    let normLat = lat == 0 ? 0.0 : lat
+    let normLon = lon == 0 ? 0.0 : lon
     var result: Snapshot = [:]
     for d in domains {
         var values: [String: Pref?] = [:]
-        for (k,v) in zip(keys, [lat,lon,10.0]) { values[k] = .some(Pref(kind: "float", value: String(v))) }
+        for (k,v) in zip(keys, [normLat, normLon, 10.0]) { values[k] = .some(Pref(kind: "float", value: String(v))) }
         result[d] = values
     }
     return result
@@ -204,6 +234,7 @@ final class DiskBackups: Backups {
     }
     deinit { close(lockFD); close(dirFD) }
     func load(_ name: String) throws -> Snapshot? {
+        guard isValidBackupFilename(name) else { throw AppError("备份文件名无效。") }
         let fd = openat(dirFD,name,O_RDONLY | O_NOFOLLOW)
         if fd < 0 && errno == ENOENT { return nil }
         guard fd >= 0 else { throw AppError("无法安全读取备份。") }
@@ -211,26 +242,50 @@ final class DiskBackups: Backups {
         var info = stat()
         guard fstat(fd,&info) == 0, info.st_uid == 0, info.st_mode & S_IFMT == S_IFREG,
               info.st_mode & 0o7777 == 0o600, info.st_size <= 16384 else { throw AppError("备份的权限或大小不正确。") }
-        var bytes = [UInt8](repeating:0,count:16385)
-        let count = Darwin.read(fd,&bytes,bytes.count)
-        guard count >= 0, count <= 16384 else { throw AppError("读取备份失败。") }
-        let data = try JSONDecoder().decode(Snapshot.self,from: Data(bytes.prefix(count)))
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw AppError("读取备份失败。")
+            }
+            if n == 0 { break }
+            if buffer.count + n > 16384 { throw AppError("备份的权限或大小不正确。") }
+            buffer.append(contentsOf: chunk.prefix(n))
+        }
+        let data = try JSONDecoder().decode(Snapshot.self, from: buffer)
         try validate(data); return data
     }
     func save(_ data: Snapshot, as name: String) throws {
+        guard isValidBackupFilename(name) else { throw AppError("备份文件名无效。") }
         try validate(data)
         let bytes = try JSONEncoder().encode(data)
         let temp = ".write-" + UUID().uuidString
         let fd = openat(dirFD,temp,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,0o600)
         guard fd >= 0 else { throw AppError("无法创建备份。") }
         defer { close(fd); unlinkat(dirFD,temp,0) }
-        let count = bytes.withUnsafeBytes { Darwin.write(fd,$0.baseAddress,bytes.count) }
-        guard count == bytes.count, fsync(fd) == 0 else { throw AppError("保存备份失败。") }
+        let wroteAll: Bool = bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return bytes.isEmpty }
+            var offset = 0
+            while offset < bytes.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                offset += n
+            }
+            return true
+        }
+        guard wroteAll, fsync(fd) == 0 else { throw AppError("保存备份失败。") }
         // linkat creates the destination exclusively, never replacing a previous original.
         guard linkat(dirFD,temp,dirFD,name,0) == 0 else { throw AppError("备份已存在或无法保存；已停止操作。") }
         guard fsync(dirFD) == 0 else { throw AppError("无法确认备份已保存。") }
     }
     func remove(_ name: String) throws {
+        guard isValidBackupFilename(name) else { throw AppError("备份文件名无效。") }
         guard unlinkat(dirFD,name,0) == 0 || errno == ENOENT else { throw AppError("无法清理已完成的备份。") }
         guard fsync(dirFD) == 0 else { throw AppError("无法确认备份状态已保存。") }
     }
