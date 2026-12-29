@@ -2,6 +2,13 @@
 
 本文件按时间倒序记录 **MacGPS（Mac 位置修改）** 的功能迭代、安全加固、Bug 修复与验证结果。
 
+## 2026-12-29 — 统一升级苹果味品牌 Logo（`yushu-apple-logo` 规范）
+
+- **更新内容**：将 MacGPS 应用图标升级为 Apple Maps Tahoe 通透叠层液态玻璃定位导航标（`AppIcon.icns` 与 `Tools/AppIcon-1024.png`），统一对标工作室三大苹果风标杆。
+- **修改内容**：更新 `AppIcon.icns`, `Tools/AppIcon-1024.png`。
+- **原因与踩坑**：对齐宇数工作室三大旗舰标杆（浅图通透叠层玻璃、Mac解锁助手欧泊微光、投音深邃黑曜石极简），并按平台原生规格分别输出 macOS HIG `.icns`、iOS 1024 无透明 RGB、Android Adaptive Icon 与 Web Retina Favicon。
+- **验证方式**：校验所有输出尺寸/色彩通道、`sips` 验证 `.icns`、`bash -n` 校验构建脚本、XML 解析校验 Android 图标清单并通过 156px/24px 双背景目视验收。
+
 ## [2026-12-25] 安全审计、核心 Bug 修复、Magpie 风格自动更新与全离线测试补齐
 
 ### 更新内容
